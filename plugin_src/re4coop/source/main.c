@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000117; // 1.23
+attr_public uint32_t g_pluginVersion = 0x00000118; // 1.24
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.23"
+#define RE4COOP_VER_STR "1.24"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2213,6 +2213,17 @@ static void re4_hook_keep(void) {
 // se mira si su objeto empieza por la tabla de cPlAshley y, entre las que salgan, se queda con
 // la que CAMBIA sola en 150 ms (un muñeco vivo respira y se anima; una copia muerta no).
 
+// LO QUE SALIO MAL EN LA v1.23 (esto es lo que arregla la 1.24):
+//   - Encontro un objeto con la tabla de cPlAshley, si, pero DORMIDO: el log dice "cambia=0",
+//     ni un byte cambiado en 150 ms. Y como el codigo, cuando ninguna candidata se movia, se
+//     quedaba con la primera de todas, se engancho esa. Esa es la razon de que el mando 2
+//     dejara de tocar a Leon y de que no apareciera nadie: se estaban dando empujones a un
+//     objeto que el juego no simula, y la camara temblaba al leerlo.
+//   - Tampoco se sabia donde estaba Leon en modo juego ("Leon d=-1"), asi que no habia ninguna
+//     comprobacion de sentido: la Ashley buena va SIEMPRE al lado de Leon.
+// La 1.24: Leon se localiza tambien en modo juego (sus dos ranuras conocidas), solo se acepta
+// un muñeco que se mueva solo o que este pegado a Leon, y un vigilante suelta a Ashley y
+// devuelve el mando 2 a Leon si en 3 s de empujones no se ha movido.
 #define RE4_ASH_HZ    120
 #define RE4_ASH_SPEED 1100.0f
 #define RE4_ASH_DEAD  30
@@ -2229,6 +2240,12 @@ static float g_ash_want_z;
 static int g_ash_have_want;
 static unsigned long g_ash_writes;
 static unsigned long g_ash_rewritten;
+static int g_ash_pushing;          // el mando 2 esta empujando ahora mismo
+static long g_ash_push_ticks;      // frames que lleva empujando sin parar
+static float g_ash_push_x0;        // donde empezo el tramo de empujones
+static float g_ash_push_z0;
+static int g_ash_push_fails;       // tramos de 1 s en los que no se movio nada
+static int g_ash_drop_now;         // hay que soltarla al principio de la vuelta
 
 static float re4_absf(float v) {
     return v < 0.0f ? -v : v;
@@ -2393,6 +2410,130 @@ static int re4_ash_add(uintptr_t obj, uintptr_t slot, uintptr_t vt, uintptr_t *c
     return 1;
 }
 
+// ---- v1.24: comprobar que el muñeco esta VIVO antes de engancharlo ----
+//
+// La 1.23 se quedaba con la primera candidata aunque no se moviera ("cambia=0") y ahi estuvo
+// el fallo de la prueba: ese objeto era una plantilla dormida del juego. Se le empujaba la
+// posicion 120 veces por segundo, el juego no la movia por su cuenta, no aparecia nadie... y
+// la camara temblaba porque algo la estaba leyendo. Ahora, antes de aceptar a nadie, se mira
+// si su memoria cambia sola (un personaje vivo respira y se anima cada frame) y se comprueba
+// que este cerca de Leon, que ya se sabe donde esta tambien en modo juego.
+#define RE4_ASH_LIFE_BYTES 0x200
+#define RE4_VT_LEON       0x0000000000d28500ULL   // la de Leon (medida en la v1.05)
+#define RE4_LEON_SLOT_A   0x0000000000d58ee0ULL   // las dos ranuras que lo tienen (v1.05)
+#define RE4_LEON_SLOT_B   0x0000000000ea5b10ULL
+#define RE4_ASH_NEAR      6000.0f    // Ashley nunca esta a mas de esto de Leon
+#define RE4_ASH_NEAREST   1500.0f    // dormida solo se acepta si esta pegada a el
+#define RE4_ASH_PUSH_MIN  20.0f      // en 1 s de empujones tiene que moverse al menos esto
+
+static uintptr_t g_ash_banned;      // objeto que ya se demostro que no obedece
+
+// Cuantos bytes de su memoria cambian solos en 150 ms. Un muñeco vivo nunca da 0.
+static int re4_ash_alive(uintptr_t obj, int fast) {
+    unsigned char a0[RE4_ASH_LIFE_BYTES];
+    unsigned char a1[RE4_ASH_LIFE_BYTES];
+    int diff = 0;
+    if (!re4_ash_ok(obj, RE4_ASH_LIFE_BYTES)) {
+        return -1;
+    }
+    for (int k = 0; k < RE4_ASH_LIFE_BYTES; k++) {
+        a0[k] = *(volatile unsigned char *)(obj + (uintptr_t)k);
+    }
+    if (fast) {
+        re4_usleep(150000u);
+    } else {
+        re4_sleep(1);
+    }
+    for (int k = 0; k < RE4_ASH_LIFE_BYTES; k++) {
+        a1[k] = *(volatile unsigned char *)(obj + (uintptr_t)k);
+        if (a1[k] != a0[k]) {
+            diff++;
+        }
+    }
+    return diff;
+}
+
+// ¿El objeto es de esa clase y su posicion tiene sentido?
+static int re4_ash_obj_ok(uintptr_t obj, uintptr_t vt, float *px, float *pz) {
+    if (obj == 0 || !re4_ash_ok(obj, 0x48)) {
+        return 0;
+    }
+    if (*(volatile uint64_t *)obj != (uint64_t)vt) {
+        return 0;
+    }
+    float x = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x24));
+    float y = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x28));
+    float z = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x44));
+    if (!(re4_absf(x) < RE4_ASH_XY_MAX) || !(re4_absf(z) < RE4_ASH_XY_MAX)) {
+        return 0;
+    }
+    if (!(re4_absf(y) < RE4_ASH_Y_MAX)) {
+        return 0;
+    }
+    if (re4_absf(x) < 1.0f && re4_absf(z) < 1.0f) {
+        return 0;
+    }
+    if (px != NULL) {
+        *px = x;
+    }
+    if (pz != NULL) {
+        *pz = z;
+    }
+    return 1;
+}
+
+// Leon en modo juego, sin reconocimiento: se leen las dos ranuras del juego que lo tienen
+// (apuntadas en la v1.05) y se comprueba que el objeto es de su clase. Si no estan, se barre
+// por ultimo recurso buscando un objeto de su clase. Sirve para descartar Ashleys de pega:
+// la de verdad va al lado de el.
+static uintptr_t re4_leon_known(void) {
+    if (g_leon_live != 0 && re4_ash_obj_ok(g_leon_live, (uintptr_t)RE4_VT_LEON, NULL, NULL)) {
+        return g_leon_live;
+    }
+    uintptr_t slots[2];
+    slots[0] = (uintptr_t)RE4_LEON_SLOT_A;
+    slots[1] = (uintptr_t)RE4_LEON_SLOT_B;
+    for (int i = 0; i < 2; i++) {
+        if (!re4_ash_ok(slots[i], 8)) {
+            continue;
+        }
+        uint64_t v = *(volatile uint64_t *)slots[i];
+        if (v < 0x100000000ULL || re4_in_module(v)) {
+            continue;
+        }
+        if (re4_ash_obj_ok((uintptr_t)v, (uintptr_t)RE4_VT_LEON, NULL, NULL)) {
+            g_leon_live = (uintptr_t)v;
+            return g_leon_live;
+        }
+    }
+    long left = 60000;
+    for (int s = 0; s < g_nseg && left > 0; s++) {
+        Seg *sg = &g_seg[s];
+        if (sg->p == NULL || sg->n < 8 || !(sg->prot & 2) || (sg->prot & 4)) {
+            continue;
+        }
+        const unsigned char *b = sg->p;
+        for (size_t off = 0; off + 8 <= sg->n; off += 8) {
+            if (--left <= 0) {
+                break;
+            }
+            uint64_t v = re4_rd64(b + off);
+            if ((v & 7) != 0 || v < 0x100000000ULL || v >= 0x0000080000000000ULL) {
+                continue;
+            }
+            if (re4_in_module(v)) {
+                continue;
+            }
+            if (!re4_ash_obj_ok((uintptr_t)v, (uintptr_t)RE4_VT_LEON, NULL, NULL)) {
+                continue;
+            }
+            g_leon_live = (uintptr_t)v;
+            return g_leon_live;
+        }
+    }
+    return 0;
+}
+
 // Busca el objeto VIVO de Ashley mirando los punteros del propio juego: cada ranura del eboot
 // que apunta a la memoria de trabajo se prueba, y si el objeto al que apunta empieza por la
 // tabla de cPlAshley, es una candidata. Despues se queda con la que cambia sola (la viva).
@@ -2412,6 +2553,7 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     int have_leon = 0;
     float lx = 0.0f;
     float lz = 0.0f;
+    re4_leon_known();          // v1.24: Leon tambien en modo juego
     have_leon = re4_leon_pos(&lx, &lz);
 
     for (int s = 0; s < g_nseg; s++) {
@@ -2487,47 +2629,75 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
         return 0;
     }
 
-    // La de verdad es la que se mueve sola: se mira su memoria dos veces con 150 ms de
-    // diferencia. Una copia muerta del eboot no cambia ni un byte.
+    // v1.24: la de verdad es la que se mueve SOLA. Se mira su memoria (0x200 bytes) con 150 ms
+    // de diferencia: un muñeco vivo respira y se anima; una plantilla dormida no cambia ni un
+    // byte. En la 1.23, cuando ninguna cambiaba, se elegia la primera de todas: ese fue el
+    // fallo (Ashley de pega, camara temblando y nadie a los mandos).
     int best = -1;
     float best_d = 0.0f;
+    int best_diff = 0;
+    int alive = 0;
+    int asleep = 0;
     for (int i = 0; i < nc; i++) {
-        unsigned char a0[0x40];
-        unsigned char a1[0x40];
-        int diff = 0;
-        if (!re4_ash_ok(cand[i], 0x40)) {
+        if (cand[i] == g_ash_banned) {
+            LOGF("   Ashley candidata: obj=0x%llx ya se probo y no obedece (se salta)\n",
+                 (unsigned long long)cand[i]);
             continue;
         }
-        for (int k = 0; k < 0x40; k++) {
-            a0[k] = *(volatile unsigned char *)(cand[i] + (uintptr_t)k);
-        }
-        if (fast) {
-            re4_usleep(150000u);
-        } else {
-            re4_sleep(1);
-        }
-        for (int k = 0; k < 0x40; k++) {
-            a1[k] = *(volatile unsigned char *)(cand[i] + (uintptr_t)k);
-            if (a1[k] != a0[k]) {
-                diff++;
-            }
+        int diff = re4_ash_alive(cand[i], fast);
+        if (diff < 0) {
+            continue;
         }
         float d = have_leon ? re4_distf(c_x[i] - lx, c_z[i] - lz) : -1.0f;
         LOGF("   Ashley candidata: slot=0x%llx obj=0x%llx x=%.1f y=%.1f z=%.1f cambia=%d d_leon=%.0f\n",
              (unsigned long long)cslot[i], (unsigned long long)cand[i],
              c_x[i], c_y[i], c_z[i], diff, d);
-        if (diff > 0) {
-            if (best < 0 || (have_leon && d < best_d)) {
+        if (have_leon && d > RE4_ASH_NEAR) {
+            LOGF("      descartada: a %.0f de Leon, demasiado lejos para ser ella\n", d);
+            continue;
+        }
+        if (diff >= 2) {
+            alive++;
+            if (best < 0 || (have_leon && d < best_d) || (!have_leon && diff > best_diff)) {
                 best = i;
                 best_d = d;
+                best_diff = diff;
             }
+        } else {
+            asleep++;
+        }
+    }
+    LOGF("   Ashley: %d vivas, %d dormidas, %d candidatas\n", alive, asleep, nc);
+    if (best < 0 && have_leon) {
+        // Ninguna se mueve sola: solo se prueba una dormida si esta PEGADA a Leon (puede ser
+        // ella en una pose quieta). El vigilante de los empujones la suelta en 3 s si no
+        // obedece, asi que no hay peligro de quedarse sin controlar a nadie.
+        float bd = 0.0f;
+        for (int i = 0; i < nc; i++) {
+            if (cand[i] == g_ash_banned) {
+                continue;
+            }
+            float d = re4_distf(c_x[i] - lx, c_z[i] - lz);
+            if (d > RE4_ASH_NEAREST) {
+                continue;
+            }
+            if (best < 0 || d < bd) {
+                best = i;
+                bd = d;
+            }
+        }
+        if (best >= 0) {
+            best_d = bd;
+            LOGF("   Ashley dormida: pruebo la que esta pegada a Leon (d=%.0f); si no obedece la suelto\n",
+                 bd);
         }
     }
     if (best < 0) {
-        best = 0;   // ninguna cambio en este instante: me quedo con la primera con buena pinta
+        LOGF("   Ashley: ninguna utilizable ahora (el mando 2 sigue con Leon, como en la 1.20)\n");
+        return 0;
     }
-    LOGF("   Ashley elegida: slot=0x%llx obj=0x%llx\n",
-         (unsigned long long)cslot[best], (unsigned long long)cand[best]);
+    LOGF("   Ashley elegida: slot=0x%llx obj=0x%llx (d_leon=%.0f)\n",
+         (unsigned long long)cslot[best], (unsigned long long)cand[best], best_d);
     return cand[best];
 }
 
@@ -2555,12 +2725,36 @@ static void *re4_ashley_thread(void *arg) {
     if (g_ash_vt == 0) {
         return NULL;
     }
+    // v1.24: Leon tambien se busca en modo juego (sus dos ranuras conocidas). Saber donde
+    // esta sirve para no enganchar una Ashley de pega que este en la otra punta del mapa.
+    if (re4_leon_known() != 0) {
+        LOGF("   Leon para comparar: obj=0x%llx\n", (unsigned long long)g_leon_live);
+    } else {
+        LOGF("   Leon: todavia no lo veo; mientras tanto no puedo comparar distancias\n");
+    }
+    log_flush();
 
     unsigned char pad[RE4_PAD_BYTES];
     int ash_tries = 0;
     long last_log = -100000;
     long total = (long)RE4_ASH_HZ * 60L * 35L;      // 35 minutos de partida
     for (long i = 0; i < total; i++) {
+        // v1.24: si el vigilante ha visto que ese objeto no obedece, se suelta aqui (antes de
+        // escribir nada mas) y el mando 2 vuelve a Leon en el acto.
+        if (g_ash_drop_now) {
+            g_ash_drop_now = 0;
+            LOGF("\n== ASHLEY: ese objeto no obedece a los empujones. Lo suelto ==\n");
+            LOGF("   el mando 2 vuelve a Leon como en la 1.20; sigo buscando otra Ashley cada 8 s\n");
+            log_flush();
+            notify_step(7, "esa Ashley no responde: mando 2 = Leon otra vez, sigo buscando");
+            g_ash_banned = g_ash_obj;
+            g_ash_obj = 0;
+            g_ash_on = 0;
+            g_ash_have_want = 0;
+            g_ash_pushing = 0;
+            g_ash_push_ticks = 0;
+            g_ash_push_fails = 0;
+        }
         if ((i % ((long)RE4_ASH_HZ * 8L)) == 0) {
             if (g_ash_obj != 0 && !re4_ashley_valid()) {
                 LOGF("   Ashley ya no esta (cambio de escena): el mando 2 vuelve a Leon\n");
@@ -2568,6 +2762,9 @@ static void *re4_ashley_thread(void *arg) {
                 g_ash_obj = 0;
                 g_ash_on = 0;
                 g_ash_have_want = 0;
+                g_ash_pushing = 0;
+                g_ash_push_ticks = 0;
+                g_ash_push_fails = 0;
             }
             if (g_ash_obj == 0) {
                 // v1.23: se busca desde el primer momento, sin esperar a nadie.
@@ -2628,7 +2825,42 @@ static void *re4_ashley_thread(void *arg) {
                     }
                 }
 
+                // v1.24: vigilante. Se mide cuanto se ha movido de verdad en cada segundo de
+                // empujones. Si el juego no la mueve, ese objeto no se puede llevar y se suelta
+                // (era lo que hacia temblar la camara en la 1.23).
                 if (lx != 0 || ly != 0) {
+                    if (!g_ash_pushing) {
+                        g_ash_pushing = 1;
+                        g_ash_push_ticks = 0;
+                        g_ash_push_x0 = cx;
+                        g_ash_push_z0 = cz;
+                    }
+                    g_ash_push_ticks++;
+                    if (g_ash_push_ticks >= (long)RE4_ASH_HZ) {
+                        float mv = re4_distf(cx - g_ash_push_x0, cz - g_ash_push_z0);
+                        g_ash_push_ticks = 0;
+                        g_ash_push_x0 = cx;
+                        g_ash_push_z0 = cz;
+                        if (mv < RE4_ASH_PUSH_MIN) {
+                            g_ash_push_fails++;
+                            LOGF("   Ashley: solo se movio %.1f en 1 s de empujones (aviso %d de 3)\n",
+                                 mv, g_ash_push_fails);
+                            log_flush();
+                            if (g_ash_push_fails >= 3) {
+                                g_ash_drop_now = 1;
+                            }
+                        } else {
+                            g_ash_push_fails = 0;
+                        }
+                    }
+                } else {
+                    g_ash_pushing = 0;
+                }
+
+                if (g_ash_drop_now) {
+                    // este frame ya no se escribe nada: se suelta al principio de la vuelta
+                    g_ash_have_want = 0;
+                } else if (lx != 0 || ly != 0) {
                     float step = RE4_ASH_SPEED / (float)RE4_ASH_HZ;
                     float dx = (float)lx / 127.0f;
                     float dz = (float)ly / 127.0f;
@@ -2655,6 +2887,7 @@ static void *re4_ashley_thread(void *arg) {
                     float gx = 0.0f;
                     float gz = 0.0f;
                     float gd = -1.0f;
+                    re4_leon_known();
                     if (re4_leon_pos(&gx, &gz)) {
                         gd = re4_distf(cx - gx, cz - gz);
                     }
