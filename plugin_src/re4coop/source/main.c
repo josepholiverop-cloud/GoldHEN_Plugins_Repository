@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000116; // 1.22
+attr_public uint32_t g_pluginVersion = 0x00000117; // 1.23
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.22"
+#define RE4COOP_VER_STR "1.23"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2201,13 +2201,17 @@ static void re4_hook_keep(void) {
 // Leon como en la 1.20. Cuando Ashley desaparece (cambio de nivel, escena con ella aparte)
 // se suelta sola y el mando 2 vuelve a Leon.
 //
-// LO QUE SALIO MAL EN LA v1.21 (y esto es lo que arregla la 1.22): el buscador se quedo con
-// el PRIMER sitio donde aparecia la vtable de cPlAshley, y ese sitio era una copia muerta
-// metida dentro del propio eboot (obj=0xd380a0, x=0 y=1000 z=1550). Los empujones se
-// escribian ahi y el log lo cantaba: "reescrituras=0" durante 10 minutos, o sea que el juego
-// nunca tocaba ese objeto. Ashley de verdad ni se entero.
-// La 1.22 busca solo en la memoria de trabajo del juego (heap), descarta posiciones
-// imposibles y, si ya se sabe donde esta Leon, se queda con la Ashley que va PEGADA a el.
+// LO QUE SALIO MAL EN LA v1.21 y EN LA v1.22 (esto es lo que arregla la 1.23):
+//   - La 1.21 se quedo con el PRIMER sitio donde aparecia la vtable de cPlAshley, y ese sitio
+//     era una copia muerta metida dentro del propio eboot (obj=0xd380a0, x=0 y=1000 z=1550).
+//   - La 1.22 lo intento buscar "solo en la memoria de trabajo" del juego, pero el plugin solo
+//     conoce los trozos de memoria del eboot: no tiene forma de recorrer esa memoria de
+//     trabajo, asi que no encontraba NADA (el log lo dice: "ninguna candidata").
+//     Y como Ashley nunca aparecia, el mando 2 seguia sumandose a Leon: por eso movias a Leon.
+// La 1.23 da la vuelta al problema: no se busca a Ashley en su memoria, se buscan los PUNTEROS
+// del juego que apuntan a ella (esas ranuras si estan en el eboot). Se prueba cada puntero,
+// se mira si su objeto empieza por la tabla de cPlAshley y, entre las que salgan, se queda con
+// la que CAMBIA sola en 150 ms (un muñeco vivo respira y se anima; una copia muerta no).
 
 #define RE4_ASH_HZ    120
 #define RE4_ASH_SPEED 1100.0f
@@ -2308,78 +2312,233 @@ static int re4_leon_pos(float *px, float *pz) {
 //   - se exige una posicion con sentido (y de 1000, o x y z a la vez casi cero = no),
 //   - si se sabe donde esta Leon gana la Ashley mas cercana a el (va pegada),
 //   - se apuntan TODAS las candidatas en el log con su distancia a Leon.
-static uintptr_t re4_ashley_find(uintptr_t vt) {
-    int shown = 0;
-    uintptr_t best = 0;
-    float best_d = 0.0f;
+#define RE4_ASH_PAGE_MAX 512
+#define RE4_ASH_PTR_MAX  2000000L
+#define RE4_ASH_LOOKUPS  400L
+#define RE4_ASH_MGR_BYTES 0x400
+
+static uintptr_t g_ash_pages[RE4_ASH_PAGE_MAX];
+static int g_ash_npages;
+static long g_ash_probes;
+
+// ¿Se puede leer esta pagina de memoria? Se pregunta al sistema UNA vez por pagina y se
+// apunta, asi no se hacen cientos de miles de preguntas en cada busqueda.
+static int re4_ash_page_ok(uintptr_t page) {
+    for (int i = 0; i < g_ash_npages; i++) {
+        if (g_ash_pages[i] == page) {
+            return 1;
+        }
+    }
+    if (g_probe_fd < 0) {
+        return 0;
+    }
+    if (g_ash_npages >= RE4_ASH_PAGE_MAX) {
+        g_ash_npages = 0;      // se recicla (la memoria del juego cambia al cambiar de nivel)
+    }
+    if (!re4_readable((uint64_t)page, 0x1000)) {
+        return 0;
+    }
+    g_ash_probes++;
+    g_ash_pages[g_ash_npages++] = page;
+    return 1;
+}
+
+// ¿Se puede leer un trozo que empieza en "a" y mide "len" bytes? (puede cruzar de pagina)
+static int re4_ash_ok(uintptr_t a, size_t len) {
+    uintptr_t first = a & ~(uintptr_t)0xfff;
+    uintptr_t last = (a + (uintptr_t)len - 1) & ~(uintptr_t)0xfff;
+    if (!re4_ash_page_ok(first)) {
+        return 0;
+    }
+    if (last != first && !re4_ash_page_ok(last)) {
+        return 0;
+    }
+    return 1;
+}
+
+// Apunta una candidata si su objeto empieza por la tabla de cPlAshley y su posicion tiene
+// sentido (descarta valores de relleno y copias rotas).
+static int re4_ash_add(uintptr_t obj, uintptr_t slot, uintptr_t vt, uintptr_t *cand,
+                       uintptr_t *cslot, float *cx, float *cy, float *cz, int *nc) {
+    if (obj == 0 || !re4_ash_ok(obj, DET_BYTES)) {
+        return 0;
+    }
+    if (*(volatile uint64_t *)obj != (uint64_t)vt) {
+        return 0;
+    }
+    for (int i = 0; i < *nc; i++) {
+        if (cand[i] == obj) {
+            return 0;
+        }
+    }
+    if (*nc >= RE4_ASH_MAXC) {
+        return 0;
+    }
+    float x = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x24));
+    float y = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x28));
+    float z = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x44));
+    if (!(re4_absf(x) < RE4_ASH_XY_MAX) || !(re4_absf(z) < RE4_ASH_XY_MAX) ||
+        !(re4_absf(y) < RE4_ASH_Y_MAX)) {
+        return 0;
+    }
+    if (re4_absf(x) < 1.0f && re4_absf(z) < 1.0f) {
+        return 0;    // eso no es una posicion en el mapa
+    }
+    cand[*nc] = obj;
+    cslot[*nc] = slot;
+    cx[*nc] = x;
+    cy[*nc] = y;
+    cz[*nc] = z;
+    (*nc)++;
+    return 1;
+}
+
+// Busca el objeto VIVO de Ashley mirando los punteros del propio juego: cada ranura del eboot
+// que apunta a la memoria de trabajo se prueba, y si el objeto al que apunta empieza por la
+// tabla de cPlAshley, es una candidata. Despues se queda con la que cambia sola (la viva).
+// Segunda vuelta: si el objeto es un gestor del juego (cMgr, cPlayer, cSub...), se mira dentro
+// de el por si Ashley esta apuntada ahi y no en una ranura suelta.
+static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
+    uintptr_t cand[RE4_ASH_MAXC];
+    uintptr_t cslot[RE4_ASH_MAXC];
+    float c_x[RE4_ASH_MAXC];
+    float c_y[RE4_ASH_MAXC];
+    float c_z[RE4_ASH_MAXC];
+    int nc = 0;
+    long tried = 0;
+    long lookups = 0;
+    long probes0 = g_ash_probes;
+    int in_mgr = 0;
     int have_leon = 0;
     float lx = 0.0f;
     float lz = 0.0f;
     have_leon = re4_leon_pos(&lx, &lz);
+
     for (int s = 0; s < g_nseg; s++) {
         Seg *sg = &g_seg[s];
-        if (sg->p == NULL || sg->n < DET_BYTES || !(sg->prot & 2) || (sg->prot & 4)) {
-            continue;
-        }
-        if ((uint64_t)(uintptr_t)sg->p < RE4_ASH_HEAP_MIN) {
-            continue;   // v1.22: el eboot (y sus copias plantilla) no son objetos vivos
+        if (sg->p == NULL || sg->n < 8 || !(sg->prot & 2) || (sg->prot & 4)) {
+            continue;   // solo los datos escribibles del juego (donde estan las ranuras)
         }
         const unsigned char *b = sg->p;
         size_t n = sg->n;
         for (size_t off = 0; off + 8 <= n; off += 8) {
             uint64_t v = re4_rd64(b + off);
-            uintptr_t obj = 0;
-            if (v == (uint64_t)vt) {
-                obj = (uintptr_t)(b + off);      // el objeto vive aqui dentro
-            } else if ((v & 7) == 0 && v >= RE4_ASH_HEAP_MIN && v < 0x0000080000000000ULL) {
-                if (!re4_readable(v, 8)) {
+            if ((v & 7) != 0 || v < 0x100000000ULL || v >= 0x0000080000000000ULL) {
+                continue;   // alineado y fuera del eboot: puede ser un objeto de la partida
+            }
+            if (re4_in_module(v)) {
+                continue;   // dentro del propio eboot: copias plantilla, no muñecos vivos
+            }
+            if (tried >= RE4_ASH_PTR_MAX) {
+                break;
+            }
+            tried++;
+            if (((uintptr_t)v & 0xfff) > 0xff8) {
+                continue;   // justo en el borde de una pagina: no me arriesgo
+            }
+            if (!re4_ash_page_ok((uintptr_t)v & ~(uintptr_t)0xfff)) {
+                continue;
+            }
+            uint64_t q = *(volatile uint64_t *)(uintptr_t)v;
+            if (q == (uint64_t)vt) {
+                re4_ash_add((uintptr_t)v, (uintptr_t)(b + off), vt, cand, cslot,
+                            c_x, c_y, c_z, &nc);
+                continue;
+            }
+            // Segunda vuelta: ¿el objeto es un gestor? Entonces se mira dentro de el.
+            if (lookups >= RE4_ASH_LOOKUPS || q < (uint64_t)g_base || q >= 0x100000000ULL ||
+                re4_in_code(q)) {
+                continue;
+            }
+            lookups++;
+            int ci = re4_find_cen(q);
+            if (ci < 0 || g_cen[ci].name < 0) {
+                continue;
+            }
+            const char *nm = re4_cen_name(ci);
+            if (!re4_contains(nm, "Mgr") && !re4_contains(nm, "Manager") &&
+                !re4_contains(nm, "Player") && !re4_contains(nm, "cSub")) {
+                continue;
+            }
+            if (!re4_ash_ok((uintptr_t)v, RE4_ASH_MGR_BYTES)) {
+                continue;
+            }
+            for (uintptr_t k = 0; k + 8 <= (uintptr_t)RE4_ASH_MGR_BYTES; k += 8) {
+                uint64_t w = *(volatile uint64_t *)((uintptr_t)v + k);
+                if ((w & 7) != 0 || w < 0x100000000ULL || w >= 0x0000080000000000ULL) {
                     continue;
                 }
-                if (re4_rd64((const unsigned char *)(uintptr_t)v) != (uint64_t)vt) {
+                if (re4_in_module(w) || ((uintptr_t)w & 0xfff) > 0xff8) {
                     continue;
                 }
-                obj = (uintptr_t)v;              // esto es un puntero a ella
-            } else {
-                continue;
+                if (!re4_ash_page_ok((uintptr_t)w & ~(uintptr_t)0xfff)) {
+                    continue;
+                }
+                if (*(volatile uint64_t *)(uintptr_t)w == (uint64_t)vt) {
+                    in_mgr += re4_ash_add((uintptr_t)w, (uintptr_t)v + k, vt, cand, cslot,
+                                          c_x, c_y, c_z, &nc);
+                }
             }
-            if (obj < RE4_ASH_HEAP_MIN || !re4_readable(obj, DET_BYTES)) {
-                continue;
+        }
+    }
+    LOGF("   Ashley: %ld punteros mirados, %ld gestores, %ld paginas probadas, %d candidatas (%d dentro de un gestor)\n",
+         tried, lookups, g_ash_probes - probes0, nc, in_mgr);
+    if (nc == 0) {
+        return 0;
+    }
+
+    // La de verdad es la que se mueve sola: se mira su memoria dos veces con 150 ms de
+    // diferencia. Una copia muerta del eboot no cambia ni un byte.
+    int best = -1;
+    float best_d = 0.0f;
+    for (int i = 0; i < nc; i++) {
+        unsigned char a0[0x40];
+        unsigned char a1[0x40];
+        int diff = 0;
+        if (!re4_ash_ok(cand[i], 0x40)) {
+            continue;
+        }
+        for (int k = 0; k < 0x40; k++) {
+            a0[k] = *(volatile unsigned char *)(cand[i] + (uintptr_t)k);
+        }
+        if (fast) {
+            re4_usleep(150000u);
+        } else {
+            re4_sleep(1);
+        }
+        for (int k = 0; k < 0x40; k++) {
+            a1[k] = *(volatile unsigned char *)(cand[i] + (uintptr_t)k);
+            if (a1[k] != a0[k]) {
+                diff++;
             }
-            float x = re4_bits_to_float(re4_field_bits(obj, 0x24));
-            float y = re4_bits_to_float(re4_field_bits(obj, 0x28));
-            float z = re4_bits_to_float(re4_field_bits(obj, 0x44));
-            if (!(re4_absf(x) < RE4_ASH_XY_MAX) || !(re4_absf(z) < RE4_ASH_XY_MAX) ||
-                !(re4_absf(y) < RE4_ASH_Y_MAX)) {
-                continue;
-            }
-            if (re4_absf(x) < 1.0f && re4_absf(z) < 1.0f) {
-                continue;    // eso no es una posicion en el mapa
-            }
-            float d = have_leon ? re4_distf(x - lx, z - lz) : -1.0f;
-            if (shown < RE4_ASH_MAXC) {
-                shown++;
-                LOGF("   Ashley candidata: obj=0x%llx x=%.1f y=%.1f z=%.1f d_leon=%.0f\n",
-                     (unsigned long long)obj, x, y, z, d);
-            }
-            if (best == 0 || (have_leon && d < best_d)) {
-                best = obj;
+        }
+        float d = have_leon ? re4_distf(c_x[i] - lx, c_z[i] - lz) : -1.0f;
+        LOGF("   Ashley candidata: slot=0x%llx obj=0x%llx x=%.1f y=%.1f z=%.1f cambia=%d d_leon=%.0f\n",
+             (unsigned long long)cslot[i], (unsigned long long)cand[i],
+             c_x[i], c_y[i], c_z[i], diff, d);
+        if (diff > 0) {
+            if (best < 0 || (have_leon && d < best_d)) {
+                best = i;
                 best_d = d;
             }
         }
     }
-    if (best != 0) {
-        LOGF("   Ashley elegida: obj=0x%llx d_leon=%.0f (%s)\n",
-             (unsigned long long)best, best_d,
-             have_leon ? "la mas cercana a Leon" : "sin Leon de referencia: la primera");
+    if (best < 0) {
+        best = 0;   // ninguna cambio en este instante: me quedo con la primera con buena pinta
     }
-    return best;
+    LOGF("   Ashley elegida: slot=0x%llx obj=0x%llx\n",
+         (unsigned long long)cslot[best], (unsigned long long)cand[best]);
+    return cand[best];
 }
 
 static int re4_ashley_valid(void) {
-    if (g_ash_obj == 0 || !re4_readable((uint64_t)g_ash_obj, 8)) {
+    if (g_ash_obj == 0) {
         return 0;
     }
-    return re4_rd64((const unsigned char *)(uintptr_t)g_ash_obj) == (uint64_t)g_ash_vt;
+    if (!re4_ash_ok(g_ash_obj, 8)) {
+        return g_probe_fd < 0;   // si ya no se puede comprobar, no se suelta
+    }
+    return *(volatile uint64_t *)(uintptr_t)g_ash_obj == (uint64_t)g_ash_vt;
 }
 
 // Hilo propio: busca a Ashley cada 8 s hasta que aparece, y desde ahi la mueve con el mando 2.
@@ -2411,33 +2570,23 @@ static void *re4_ashley_thread(void *arg) {
                 g_ash_have_want = 0;
             }
             if (g_ash_obj == 0) {
-                // v1.22: no se busca a ciegas. Se espera a que el otro hilo localice a Leon,
-                // asi se coge la Ashley que va con el y no una copia muerta. Si a los 64 s
-                // Leon no aparece, se busca igual y se coge la primera candidata.
-                if (g_leon_live == 0 && ash_tries < 8) {
-                    if (ash_tries == 0) {
-                        LOGF("   Ashley: espero a localizar a Leon (asi se cual de ellas es la buena)\n");
-                        log_flush();
-                    }
-                    ash_tries++;
+                // v1.23: se busca desde el primer momento, sin esperar a nadie.
+                uintptr_t o = re4_ashley_find(g_ash_vt, fast);
+                if (o != 0) {
+                    g_ash_obj = o;
+                    g_ash_on = 1;
+                    g_ash_have_want = 0;
+                    float x = re4_bits_to_float(re4_field_bits(o, 0x24));
+                    float z = re4_bits_to_float(re4_field_bits(o, 0x44));
+                    LOGF("\n== ASHLEY ENCONTRADA: obj=0x%llx x=%.1f z=%.1f ==\n",
+                         (unsigned long long)o, x, z);
+                    LOGF("   desde ahora el mando 2 NO toca a Leon: Leon es solo del mando 1\n");
+                    log_flush();
+                    notify_step(7, "ASHLEY ya es tuya: muevela con el stick IZQUIERDO del mando 2");
                 } else {
-                    uintptr_t o = re4_ashley_find(g_ash_vt);
-                    if (o != 0) {
-                        g_ash_obj = o;
-                        g_ash_on = 1;
-                        g_ash_have_want = 0;
-                        float x = re4_bits_to_float(re4_field_bits(o, 0x24));
-                        float z = re4_bits_to_float(re4_field_bits(o, 0x44));
-                        LOGF("\n== ASHLEY ENCONTRADA: obj=0x%llx x=%.1f z=%.1f ==\n",
-                             (unsigned long long)o, x, z);
-                        LOGF("   desde ahora el mando 2 NO toca a Leon: Leon es solo del mando 1\n");
-                        log_flush();
-                        notify_step(7, "ASHLEY ya es tuya: muevela con el stick IZQUIERDO del mando 2");
-                    } else {
-                        LOGF("   Ashley: ninguna candidata viva en memoria todavia\n");
-                        log_flush();
-                        ash_tries++;
-                    }
+                    LOGF("   Ashley: todavia no la veo en la escena (miro otra vez en 8 s)\n");
+                    log_flush();
+                    ash_tries++;
                 }
             }
         }
