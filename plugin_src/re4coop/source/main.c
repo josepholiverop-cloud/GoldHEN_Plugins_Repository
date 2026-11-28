@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000114; // 1.20
+attr_public uint32_t g_pluginVersion = 0x00000115; // 1.21
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.20"
+#define RE4COOP_VER_STR "1.21"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -75,7 +75,11 @@ static unsigned long g_total = 0;
 static char g_buf[8192];
 static size_t g_len = 0;
 
-static void log_flush(void) {
+// v1.21: desde que hay dos hilos escribiendo en el mismo archivo (el del mando y el de
+// Ashley) hace falta un cerrojo, o las lineas se mezclan y el log queda ilegible.
+static volatile int g_log_lock = 0;
+
+static void log_flush_locked(void) {
     if (g_fd >= 0 && g_len > 0) {
         long w = re4_write(g_fd, g_buf, (unsigned long)g_len);
         if (w > 0) {
@@ -83,6 +87,13 @@ static void log_flush(void) {
         }
     }
     g_len = 0;
+}
+
+static void log_flush(void) {
+    while (__sync_lock_test_and_set(&g_log_lock, 1)) {
+    }
+    log_flush_locked();
+    __sync_lock_release(&g_log_lock);
 }
 
 static void log_open(const char *path) {
@@ -103,12 +114,15 @@ static void log_raw(const char *s, size_t n) {
     if (n > sizeof(g_buf)) {
         n = sizeof(g_buf);
     }
+    while (__sync_lock_test_and_set(&g_log_lock, 1)) {
+    }
     if (g_len + n > sizeof(g_buf)) {
-        log_flush();
+        log_flush_locked();
     }
     for (size_t i = 0; i < n; i++) {
         g_buf[g_len++] = s[i];
     }
+    __sync_lock_release(&g_log_lock);
 }
 
 #define LOGF(...) \
@@ -1974,6 +1988,12 @@ static unsigned char g_hook_p2[RE4_PAD_BYTES];
 static int g_hook_btn_logs;         // unas pocas lineas con los botones del mando 2
 static int g_hook_seen;             // unas pocas lineas diciendo con que handle lee el juego
 
+// ---- Ashley (v1.21): el mando 2 lleva a Ashley cuando ella esta en la escena ----
+// Mientras g_ash_on valga 1, el mando 2 deja de sumarse al de Leon: cada mando lleva a
+// su personaje. Si Ashley no esta (principio del juego o escena sin ella), g_ash_on vale
+// 0 y todo funciona como en la 1.20.
+static int g_ash_on;
+
 // ¿El mando 2 esta tocando algo? Si esta quieto se deja pasar el mando 1 tal cual, asi
 // el mando 1 no se queda sin respuesta cuando no se usa el segundo.
 static int re4_hook_active(const unsigned char *d) {
@@ -1999,6 +2019,10 @@ static void re4_hook_merge(int handle, void *data) {
         return;
     }
     g_hook_calls++;
+    // v1.21: si el mando 2 esta llevando a Ashley, a Leon no le llega nada suyo.
+    if (g_ash_on) {
+        return;
+    }
     if (g_hook_seen < 12) {
         g_hook_seen++;
         LOGF("   el juego pide el mando: handle %d (el 2 es %d)\n", handle, g_hook_handle);
@@ -2157,6 +2181,268 @@ static void re4_hook_keep(void) {
     }
 }
 
+// ---------------------------------------------------------------- Ashley (v1.21)
+//
+// Hasta la 1.20 los dos mandos movian al mismo Leon: lo que hacia el mando 2 se sumaba a lo
+// que leia el juego. Esto es el paso siguiente: que el mando 2 lleve a **otro** personaje.
+//
+// No se crea ningun muñeco nuevo (eso es la parte imposible: el juego reserva un solo
+// jugador por nivel). Se usa el que el juego YA tiene: **Ashley**. Su clase, cPlAshley,
+// tiene las mismas 23 funciones que la de Leon, asi que sus datos estan colocados igual:
+//   +0x24 = x   +0x28 = y   +0x44 = z   +0xb4 = giro (radianes)
+// Eso es lo mismo que se midio para Leon en la v1.10.
+//
+// El truco: mientras el mando 2 mueve el stick izquierdo, se le suma a la posicion de
+// Ashley 120 veces por segundo (los mismos empujones pequeños que se usaban con Leon en la
+// v1.10). Si el mando 2 esta quieto NO se escribe nada, asi Ashley sigue haciendo lo suyo
+// (seguir a Leon, agacharse, etc.) y no hay tirones ni peleas con su comportamiento.
+//
+// Si en la escena no hay Ashley, el hilo no engancha nada y el mando 2 sigue jugando con
+// Leon como en la 1.20. Cuando Ashley desaparece (cambio de nivel, escena con ella aparte)
+// se suelta sola y el mando 2 vuelve a Leon.
+
+#define RE4_ASH_HZ    120
+#define RE4_ASH_SPEED 1100.0f
+#define RE4_ASH_DEAD  30
+
+static uintptr_t g_ash_obj;        // el objeto de Ashley
+static uintptr_t g_ash_vt;         // vtable de su clase
+static float g_ash_want_x;         // donde la dejo el ultimo empujon
+static float g_ash_want_z;
+static int g_ash_have_want;
+static unsigned long g_ash_writes;
+static unsigned long g_ash_rewritten;
+
+static float re4_absf(float v) {
+    return v < 0.0f ? -v : v;
+}
+
+// atan2 sin libreria matematica (no esta enlazada). Error menor de 0.01 rad: de sobra para
+// girar a un muñeco hacia donde anda.
+static float re4_atan_small(float z) {
+    float zz = z * z;
+    return z * (0.995354f + zz * (-0.288679f + zz * 0.079331f));
+}
+
+static float re4_atan2f(float y, float x) {
+    float ax = re4_absf(x);
+    float ay = re4_absf(y);
+    if (ax == 0.0f && ay == 0.0f) {
+        return 0.0f;
+    }
+    if (ax >= ay) {
+        float a = re4_atan_small(y / x);
+        if (x < 0.0f) {
+            a += (y >= 0.0f) ? 3.14159265f : -3.14159265f;
+        }
+        return a;
+    }
+    float a = 1.57079633f - re4_atan_small(x / y);
+    if (y < 0.0f) {
+        a -= 3.14159265f;
+    }
+    return a;
+}
+
+// Direccion de la vtable de una clase por su nombre (la tabla de clases se armó al cargar
+// el plugin: es la misma que sale en re4coop_log.txt).
+static uintptr_t re4_vtable_of_class(const char *want) {
+    for (int i = 0; i < g_ncen; i++) {
+        if (g_cen[i].name < 0) {
+            continue;
+        }
+        if (!re4_contains(re4_cen_name(i), want)) {
+            continue;
+        }
+        return g_cen[i].addr;
+    }
+    return 0;
+}
+
+// Busca el objeto de Ashley: cualquier sitio de los datos del juego que tenga delante la
+// vtable de cPlAshley (el objeto mismo, o un puntero a el). Se comprueba que sus campos de
+// posicion sean numeros con sentido antes de devolverlo: asi no se escribe a ciegas en el
+// sitio equivocado.
+static uintptr_t re4_ashley_find(uintptr_t vt) {
+    int shown = 0;
+    for (int s = 0; s < g_nseg; s++) {
+        Seg *sg = &g_seg[s];
+        if (sg->p == NULL || sg->n < DET_BYTES || !(sg->prot & 2) || (sg->prot & 4)) {
+            continue;
+        }
+        const unsigned char *b = sg->p;
+        size_t n = sg->n;
+        for (size_t off = 0; off + 8 <= n; off += 8) {
+            uint64_t v = re4_rd64(b + off);
+            uintptr_t obj = 0;
+            if (v == (uint64_t)vt) {
+                obj = (uintptr_t)(b + off);      // el objeto vive aqui dentro
+            } else if ((v & 7) == 0 && v >= 0x100000000ULL && v < 0x0000800000000000ULL) {
+                if (!re4_readable(v, 8)) {
+                    continue;
+                }
+                if (re4_rd64((const unsigned char *)(uintptr_t)v) != (uint64_t)vt) {
+                    continue;
+                }
+                obj = (uintptr_t)v;              // esto es un puntero a ella
+            } else {
+                continue;
+            }
+            if (!re4_readable(obj, DET_BYTES)) {
+                continue;
+            }
+            float x = re4_bits_to_float(re4_field_bits(obj, 0x24));
+            float y = re4_bits_to_float(re4_field_bits(obj, 0x28));
+            float z = re4_bits_to_float(re4_field_bits(obj, 0x44));
+            if (!(x > -100000.0f && x < 100000.0f) ||
+                !(z > -100000.0f && z < 100000.0f) ||
+                !(y > -10000.0f && y < 10000.0f)) {
+                continue;
+            }
+            if (re4_absf(x) < 1.0f && re4_absf(z) < 1.0f) {
+                continue;    // eso no es una posicion en el mapa
+            }
+            if (shown < 6) {
+                shown++;
+                LOGF("   Ashley candidata: obj=0x%llx x=%.1f y=%.1f z=%.1f\n",
+                     (unsigned long long)obj, x, y, z);
+            }
+            return obj;
+        }
+    }
+    return 0;
+}
+
+static int re4_ashley_valid(void) {
+    if (g_ash_obj == 0 || !re4_readable((uint64_t)g_ash_obj, 8)) {
+        return 0;
+    }
+    return re4_rd64((const unsigned char *)(uintptr_t)g_ash_obj) == (uint64_t)g_ash_vt;
+}
+
+// Hilo propio: busca a Ashley cada 8 s hasta que aparece, y desde ahi la mueve con el mando 2.
+// Deja una linea cada 5 s en el log, para saber si anda, hacia donde y si el juego se la
+// queda reescribiendo (las "reescrituras").
+static void *re4_ashley_thread(void *arg) {
+    (void)arg;
+    int fast = (re4_usleep(1000) == 0) ? 1 : 0;
+    g_ash_vt = re4_vtable_of_class("cPlAshley");
+    LOGF("\n== ASHLEY: la clase cPlAshley %s (vtable 0x%llx) ==\n",
+         g_ash_vt != 0 ? "existe" : "NO aparece en este juego (no habra mando 2 para ella)",
+         (unsigned long long)g_ash_vt);
+    log_flush();
+    if (g_ash_vt == 0) {
+        return NULL;
+    }
+
+    unsigned char pad[RE4_PAD_BYTES];
+    long last_log = -100000;
+    long total = (long)RE4_ASH_HZ * 60L * 35L;      // 35 minutos de partida
+    for (long i = 0; i < total; i++) {
+        if ((i % ((long)RE4_ASH_HZ * 8L)) == 0) {
+            if (g_ash_obj != 0 && !re4_ashley_valid()) {
+                LOGF("   Ashley ya no esta (cambio de escena): el mando 2 vuelve a Leon\n");
+                log_flush();
+                g_ash_obj = 0;
+                g_ash_on = 0;
+                g_ash_have_want = 0;
+            }
+            if (g_ash_obj == 0) {
+                uintptr_t o = re4_ashley_find(g_ash_vt);
+                if (o != 0) {
+                    g_ash_obj = o;
+                    g_ash_on = 1;
+                    g_ash_have_want = 0;
+                    float x = re4_bits_to_float(re4_field_bits(o, 0x24));
+                    float z = re4_bits_to_float(re4_field_bits(o, 0x44));
+                    LOGF("\n== ASHLEY ENCONTRADA: obj=0x%llx x=%.1f z=%.1f ==\n",
+                         (unsigned long long)o, x, z);
+                    LOGF("   desde ahora el mando 2 NO toca a Leon: Leon es solo del mando 1\n");
+                    log_flush();
+                    notify_step(7, "ASHLEY ya es tuya: muevela con el stick IZQUIERDO del mando 2");
+                }
+            }
+        }
+
+        if (g_ash_on && g_pad_read != NULL && g_hook_handle >= 0) {
+            if (g_pad_read(g_hook_handle, pad) == 0) {
+                int lx = re4_pad_stick(pad[RE4_PAD_LX]);
+                int ly = re4_pad_stick(pad[RE4_PAD_LY]);
+                int rx = re4_pad_stick(pad[RE4_PAD_RX]);
+                if (lx > RE4_ASH_DEAD) {
+                    lx -= RE4_ASH_DEAD;
+                } else if (lx < -RE4_ASH_DEAD) {
+                    lx += RE4_ASH_DEAD;
+                } else {
+                    lx = 0;
+                }
+                if (ly > RE4_ASH_DEAD) {
+                    ly -= RE4_ASH_DEAD;
+                } else if (ly < -RE4_ASH_DEAD) {
+                    ly += RE4_ASH_DEAD;
+                } else {
+                    ly = 0;
+                }
+                if (rx > RE4_ASH_DEAD) {
+                    rx -= RE4_ASH_DEAD;
+                } else if (rx < -RE4_ASH_DEAD) {
+                    rx += RE4_ASH_DEAD;
+                } else {
+                    rx = 0;
+                }
+
+                float cx = re4_bits_to_float(re4_field_bits(g_ash_obj, 0x24));
+                float cz = re4_bits_to_float(re4_field_bits(g_ash_obj, 0x44));
+
+                // Si el juego la ha movido por su cuenta desde el ultimo empujon, se apunta.
+                if (g_ash_have_want) {
+                    if (re4_absf(cx - g_ash_want_x) > 2.0f || re4_absf(cz - g_ash_want_z) > 2.0f) {
+                        g_ash_rewritten++;
+                    }
+                }
+
+                if (lx != 0 || ly != 0) {
+                    float step = RE4_ASH_SPEED / (float)RE4_ASH_HZ;
+                    float dx = (float)lx / 127.0f;
+                    float dz = (float)ly / 127.0f;
+                    g_ash_want_x = cx + dx * step;
+                    g_ash_want_z = cz - dz * step;
+                    g_ash_have_want = 1;
+                    re4_set_field(g_ash_obj, 0x24, re4_float_to_bits(g_ash_want_x));
+                    re4_set_field(g_ash_obj, 0x44, re4_float_to_bits(g_ash_want_z));
+                    re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(re4_atan2f(dx, -dz)));
+                    g_ash_writes++;
+                } else if (rx != 0) {
+                    // Stick derecho quieto arriba/abajo: girarla en el sitio.
+                    float a = re4_bits_to_float(re4_field_bits(g_ash_obj, 0xb4));
+                    a += (float)rx * 0.0035f;
+                    re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(a));
+                    g_ash_have_want = 0;
+                    g_ash_writes++;
+                } else {
+                    g_ash_have_want = 0;
+                }
+
+                if ((i - last_log) >= (long)RE4_ASH_HZ * 5L) {
+                    last_log = i;
+                    LOGF("   Ashley x=%.1f z=%.1f | stick izq=%d,%d der=%d | escrituras=%lu reescrituras=%lu\n",
+                         cx, cz, lx, ly, rx, g_ash_writes, g_ash_rewritten);
+                    log_flush();
+                }
+            }
+        }
+
+        if (fast) {
+            re4_usleep(1000000u / (unsigned int)RE4_ASH_HZ);
+        } else if (((i + 1) % (long)RE4_ASH_HZ) == 0) {
+            re4_sleep(1);
+        }
+    }
+    LOGF("   Ashley: fin del hilo (35 minutos)\n");
+    log_flush();
+    return NULL;
+}
+
 // Engancha el mando 2 a la entrada del juego. Devuelve cuantos punteros se cambiaron.
 static int re4_inp_redirect(int slot, int step_no) {
     if (slot < 0 || slot >= g_pad_n || g_pad_read == NULL) {
@@ -2292,7 +2578,19 @@ static void *re4_scan_thread(void *arg) {
             log_flush();
         }
         if (slot >= 0 && re4_inp_redirect(slot, 4) > 0) {
-            notify_step(5, "LISTO: juega con el MANDO 2 (el 1 tambien vale)");
+            notify_step(5, "LISTO: mando 1 = Leon y mando 2 = Ashley cuando aparezca");
+            // v1.21: hilo aparte para Ashley. Va antes de re4_hook_keep porque ese se queda
+            // dando vueltas media hora.
+            {
+                void *th = NULL;
+                int r = re4_thread_create(&th, NULL, re4_ashley_thread, NULL, "re4coop_ashley");
+                if (r != 0) {
+                    LOGF("   no pude arrancar el hilo de Ashley (0x%08X)\n", (unsigned int)r);
+                } else {
+                    LOGF("   hilo de Ashley en marcha: el mando 2 la lleva en cuanto aparezca\n");
+                }
+                log_flush();
+            }
             re4_hook_keep();
         } else if (slot >= 0) {
             notify_step(6, "no pude enganchar el mando 2: queda anotado en el log");
