@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000113; // 1.19
+attr_public uint32_t g_pluginVersion = 0x00000114; // 1.20
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.19"
+#define RE4COOP_VER_STR "1.20"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -1178,6 +1178,39 @@ static int re4_pad_open_all(void) {
     return n;
 }
 
+// v1.20: el mando 2 es el de la OTRA cuenta (el invitado). Se abre SOLO ese y no se toca el
+// mando 1, que es el que el juego usa para todo. En la 1.19 se abrian todas las cuentas y
+// ademas se elegia el mando "que mas se movia": bastaba rozar el mando 1 en la sonda para
+// quedarse con el, y entonces el juego leia su propio mando y el 2 no hacia nada.
+static int re4_pad_open_guest(void) {
+    unsigned char prm[16];
+    for (int k = 0; k < 16; k++) {
+        prm[k] = 0;
+    }
+    int logins[4];
+    int nl = re4_pad_login_users(logins, 4);
+    int main_user = re4_pad_user();
+    if (nl > 0) {
+        main_user = logins[0];
+    }
+    LOGF("   cuenta del juego (mando 1): 0x%x\n", main_user);
+    log_flush();
+    for (int j = 0; j < nl; j++) {
+        if (logins[j] == main_user || logins[j] == 0 || logins[j] == -1) {
+            continue;
+        }
+        for (int idx = 0; idx < 4 && g_pad_n == 0; idx++) {
+            re4_pad_try_one(logins[j], idx, prm, 1);
+        }
+        if (g_pad_n > 0) {
+            break;
+        }
+    }
+    LOGF("   mandos abiertos: %d\n", g_pad_n);
+    log_flush();
+    return g_pad_n;
+}
+
 static int re4_pad_read_one(int slot) {
     if (slot < 0 || slot >= g_pad_n) {
         return -1;
@@ -1939,6 +1972,7 @@ static unsigned long g_hook_calls;  // veces que el juego pidio el mando
 static unsigned long g_hook_used;   // veces que fueron los datos del mando 2
 static unsigned char g_hook_p2[RE4_PAD_BYTES];
 static int g_hook_btn_logs;         // unas pocas lineas con los botones del mando 2
+static int g_hook_seen;             // unas pocas lineas diciendo con que handle lee el juego
 
 // ¿El mando 2 esta tocando algo? Si esta quieto se deja pasar el mando 1 tal cual, asi
 // el mando 1 no se queda sin respuesta cuando no se usa el segundo.
@@ -1965,6 +1999,10 @@ static void re4_hook_merge(int handle, void *data) {
         return;
     }
     g_hook_calls++;
+    if (g_hook_seen < 12) {
+        g_hook_seen++;
+        LOGF("   el juego pide el mando: handle %d (el 2 es %d)\n", handle, g_hook_handle);
+    }
     if (g_hook_handle < 0 || handle == g_hook_handle) {
         return;
     }
@@ -2090,8 +2128,12 @@ static int re4_hook_count(uintptr_t want) {
 // v1.19: mientras juegas, cada 20 s mira si el juego ha vuelto a poner su puntero (al cargar
 // una partida o al reiniciar el nivel puede pasar). Si lo ha hecho, se engancha otra vez.
 // No molesta con avisos en pantalla: solo escribe en el log una linea de vez en cuando.
+// v1.20: aqui ya NO se vuelve a escribir nada en el juego. En la 1.19 se re-enganchaba cada
+// 20 s; con el juego recien arrancado eso era un cambio mas en marcha y esta version lo
+// quita para dejar solo lo que ya funcionaba en la 1.18. Solo cuenta y apunta en el log.
 static void re4_hook_keep(void) {
     int fast = (re4_usleep(1000) == 0) ? 1 : 0;
+    int checked = 0;
     for (int t = 0; t < 900; t++) {          // media hora de partida
         if (fast) {
             re4_usleep(20000000u);
@@ -2101,11 +2143,10 @@ static void re4_hook_keep(void) {
         if (g_pad_read == NULL) {
             continue;
         }
-        int left = re4_hook_count((uintptr_t)g_pad_read);
-        if (left > 0) {
-            int n = re4_hook_patch((uintptr_t)g_pad_read, (uintptr_t)&re4_pad_hook, "scePadReadState");
-            LOGF("   el juego habia puesto su puntero otra vez (%d sitio(s)): enganchado de nuevo (%d)\n",
-                 left, n);
+        if (!checked) {
+            checked = 1;
+            LOGF("   comprobacion: el puntero original del juego esta en %d sitio(s)\n",
+                 re4_hook_count((uintptr_t)g_pad_read));
             log_flush();
         }
         if ((t % 3) == 2) {
@@ -2213,21 +2254,42 @@ static void *re4_scan_thread(void *arg) {
     log_flush();
 
 #if RE4COOP_GAME_MODE
-    // v1.19: nada de fases. Se abre el mando 2, se engancha a la entrada del juego y a jugar.
+    // v1.20: nada de fases, como en la 1.19, pero con dos cambios importantes:
+    //   - se abre SOLO el mando del invitado (el mando 1 no se toca),
+    //   - se espera a que el juego arranque antes de enganchar nada.
     // El reconocimiento de abajo sigue en el archivo (por si hace falta medir algo), pero ya
     // no se ejecuta.
     {
-        notify_step(2, "re4coop v" RE4COOP_VER_STR ": buscando el mando 2...");
-        int npads = re4_pad_open_all();
-        LOGF("\n== MODO JUEGO: mandos abiertos %d ==\n", npads);
+        notify_step(2, "re4coop v" RE4COOP_VER_STR ": esperando a que arranque el juego...");
+        re4_sleep(8);
+        notify_step(3, "re4coop v" RE4COOP_VER_STR ": buscando el mando 2 (el invitado)...");
+        LOGF("\n== MODO JUEGO: mando 2 = el de la otra cuenta; el mando 1 no se toca ==\n");
+        if (re4_pad_resolve() != 0) {
+            LOGF("   libScePad no aparece\n");
+        }
         log_flush();
+        g_pad_n = 0;
         int slot = -1;
         for (int tries = 0; tries < 6 && slot < 0; tries++) {
-            slot = re4_pad_probe(3, 5);
-            if (slot < 0) {
-                LOGF("   intento %d: todavia no vi el mando 2, lo repito\n", tries + 1);
+            re4_pad_open_guest();
+            if (g_pad_n > 0) {
+                slot = 0;
+            } else {
+                LOGF("   intento %d: todavia no vi el mando del invitado\n", tries + 1);
                 log_flush();
+                re4_sleep(2);
             }
+        }
+        if (slot < 0) {
+            LOGF("   no hay invitado: barro todas las cuentas, como antes\n");
+            log_flush();
+            re4_pad_open_all();
+            slot = re4_pad_probe(3, 5);
+        }
+        if (slot >= 0) {
+            LOGF("\n== MODO JUEGO: mando 2 = cuenta 0x%x, handle %d ==\n",
+                 g_pad_user[slot], g_pad_handle[slot]);
+            log_flush();
         }
         if (slot >= 0 && re4_inp_redirect(slot, 4) > 0) {
             notify_step(5, "LISTO: juega con el MANDO 2 (el 1 tambien vale)");
