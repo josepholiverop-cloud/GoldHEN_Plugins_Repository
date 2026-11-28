@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000119; // 1.25
+attr_public uint32_t g_pluginVersion = 0x0000011a; // 1.26
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.25"
+#define RE4COOP_VER_STR "1.26"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2239,6 +2239,19 @@ static void re4_hook_keep(void) {
 // que salgan), se apunta en el log que personajes hay de verdad en la escena (censo, con su
 // direccion) y, para no volver a ciegas, se vuelca la memoria del objeto cuando las
 // coordenadas no tienen sentido.
+//
+// LO QUE SALIO MAL EN LA v1.25 (esto es lo que arregla la 1.26):
+//   - El censo YA veia a Ashley. En el log de la 1.25 sale, una y otra vez, un personaje de
+//     clase cSubAshley al lado de Leon (d_leon entre 400 y 750) que cambia de sitio entre
+//     busqueda y busqueda: esta vivo, se mueve y es ella. Y sin embargo la misma busqueda
+//     terminaba con "0 candidatas": el objeto estaba delante, el censo lo apuntaba, y la
+//     comprobacion de la vuelta principal no lo reconocia como clase "Ashley".
+//   - O sea: la 1.25 arreglaba la mitad (saber cual es) y dejaba la otra mitad rota (darla por
+//     buena). Por eso no salia ni el aviso de Ashley ni se movia nada.
+// La 1.26: la comprobacion se hace mirando el NOMBRE de la clase en ese mismo momento (no una
+// lista hecha al arrancar), y ademas lo que el censo ve como clase "Ashley" se prueba como
+// candidato por su cuenta, sin depender de ninguna lista. Cada objeto que se descarta escribe
+// en el log por que, y cada objeto que vale escribe una linea "Ashley vista en la escena".
 #define RE4_ASH_HZ    120
 #define RE4_ASH_SPEED 1100.0f
 #define RE4_ASH_DEAD  30
@@ -2355,6 +2368,34 @@ static void re4_pc_reset(void) {
             g_pc_obj[i][k] = 0;
         }
     }
+}
+
+// Indice de la clase de personaje (censo) a la que pertenece esa tabla, o -1.
+static int re4_pc_index(uint64_t vt) {
+    for (int i = 0; i < g_pc_n; i++) {
+        if ((uint64_t)g_pc_vt[i] == vt) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// v1.26: ¿esa tabla es de una clase "Ashley"? Se mira el NOMBRE de la clase en el momento,
+// no una lista hecha antes. En la 1.25 el censo veia a la cSubAshley pero la lista de tablas
+// no la reconocia, y por eso el objeto estaba delante y no se enganchaba nunca.
+static int re4_ash_class(uint64_t vt) {
+    if (re4_ash_vt_index(vt) >= 0) {
+        return 1;
+    }
+    int pc = re4_pc_index(vt);
+    if (pc >= 0 && re4_contains(re4_ash_vt_name(g_pc_vt[pc]), "Ashley")) {
+        return 1;
+    }
+    int ci = re4_find_cen(vt);
+    if (ci >= 0 && g_cen[ci].name >= 0 && re4_contains(re4_cen_name(ci), "Ashley")) {
+        return 1;
+    }
+    return 0;
 }
 
 static void re4_pc_note(uint64_t vt, uintptr_t obj) {
@@ -2542,22 +2583,49 @@ static int re4_ash_ok(uintptr_t a, size_t len) {
     return 1;
 }
 
-// Apunta una candidata si su objeto empieza por la tabla de cPlAshley y su posicion tiene
-// sentido (descarta valores de relleno y copias rotas).
+// Motivo por el que un objeto no vale como candidato. Se escribe en el log para que una
+// busqueda que falla diga POR QUE falla, en vez de callarse.
+static const char *re4_ash_why(int why) {
+    switch (why) {
+        case 1:  return "no se puede leer su memoria";
+        case 2:  return "la clase no coincide";
+        case 3:  return "repetida o ya hay demasiadas";
+        case 4:  return "coordenadas sin sentido";
+        default: return "vale";
+    }
+}
+
+// Apunta una candidata si su objeto empieza por una tabla de clase "Ashley" y su posicion
+// tiene sentido (descarta valores de relleno y copias rotas). "why" dice el motivo si no vale.
 static int re4_ash_add(uintptr_t obj, uintptr_t slot, uintptr_t vt, uintptr_t *cand,
-                       uintptr_t *cslot, float *cx, float *cy, float *cz, int *nc) {
+                       uintptr_t *cslot, float *cx, float *cy, float *cz, int *nc, int *why) {
+    if (why != NULL) {
+        *why = 0;
+    }
     if (obj == 0 || !re4_ash_ok(obj, DET_BYTES)) {
+        if (why != NULL) {
+            *why = 1;
+        }
         return 0;
     }
     if (*(volatile uint64_t *)obj != (uint64_t)vt) {
+        if (why != NULL) {
+            *why = 2;
+        }
         return 0;
     }
     for (int i = 0; i < *nc; i++) {
         if (cand[i] == obj) {
+            if (why != NULL) {
+                *why = 3;
+            }
             return 0;
         }
     }
     if (*nc >= RE4_ASH_MAXC) {
+        if (why != NULL) {
+            *why = 3;
+        }
         return 0;
     }
     float x = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x24));
@@ -2565,9 +2633,15 @@ static int re4_ash_add(uintptr_t obj, uintptr_t slot, uintptr_t vt, uintptr_t *c
     float z = re4_bits_to_float(*(volatile uint32_t *)(obj + 0x44));
     if (!(re4_absf(x) < RE4_ASH_XY_MAX) || !(re4_absf(z) < RE4_ASH_XY_MAX) ||
         !(re4_absf(y) < RE4_ASH_Y_MAX)) {
+        if (why != NULL) {
+            *why = 4;
+        }
         return 0;
     }
     if (re4_absf(x) < 1.0f && re4_absf(z) < 1.0f) {
+        if (why != NULL) {
+            *why = 4;
+        }
         return 0;    // eso no es una posicion en el mapa
     }
     cand[*nc] = obj;
@@ -2596,6 +2670,9 @@ static int re4_ash_add(uintptr_t obj, uintptr_t slot, uintptr_t vt, uintptr_t *c
 #define RE4_ASH_PUSH_MIN  20.0f      // en 1 s de empujones tiene que moverse al menos esto
 
 static uintptr_t g_ash_banned;      // objeto que ya se demostro que no obedece
+static long g_ash_ticks;            // vuelta del hilo (para contar el minuto de castigo)
+static long g_ash_ban_tick = -1;    // cuando se castigo a ese objeto
+#define RE4_ASH_BAN_TICKS ((long)RE4_ASH_HZ * 60L)   // 1 minuto de castigo, luego se reintenta
 
 // Cuantos bytes de su memoria cambian solos en 150 ms. Un muñeco vivo nunca da 0.
 static int re4_ash_alive(uintptr_t obj, int fast) {
@@ -2776,16 +2853,20 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
             }
             uint64_t q = *(volatile uint64_t *)(uintptr_t)v;
             re4_pc_note(q, (uintptr_t)v);
-            if (re4_ash_vt_index(q) >= 0) {
-                // v1.25: cualquier clase con "Ashley" vale. cPlAshley es la jugable; la que
-                // te sigue en la campana es de la familia cSub, y por eso la 1.24 no la veia.
+            if (re4_ash_class(q)) {
+                // v1.26: vale cualquier clase con "Ashley" en el nombre, y se comprueba en el
+                // momento mirando el NOMBRE de la clase (no una lista hecha antes).
+                int why = 0;
                 if (re4_ash_add((uintptr_t)v, (uintptr_t)(b + off), (uintptr_t)q, cand, cslot,
-                                c_x, c_y, c_z, &nc)) {
+                                c_x, c_y, c_z, &nc, &why)) {
                     cvt[nc - 1] = (uintptr_t)q;
-                } else if (dumps < 3) {
+                    LOGF("   Ashley vista en la escena: clase=%s obj=0x%llx slot=0x%llx x=%.1f z=%.1f\n",
+                         re4_ash_vt_name((uintptr_t)q), (unsigned long long)v,
+                         (unsigned long long)(b + off), c_x[nc - 1], c_z[nc - 1]);
+                } else if (dumps < 6) {
                     dumps++;
-                    LOGF("   Ashley: objeto 0x%llx de la clase %s con coordenadas raras:",
-                         (unsigned long long)v, re4_ash_vt_name((uintptr_t)q));
+                    LOGF("   Ashley: objeto 0x%llx de la clase %s no vale (%s):",
+                         (unsigned long long)v, re4_ash_vt_name((uintptr_t)q), re4_ash_why(why));
                     re4_ash_dump((uintptr_t)v);
                 }
                 continue;
@@ -2820,13 +2901,38 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
                     continue;
                 }
                 uint64_t wq = *(volatile uint64_t *)(uintptr_t)w;
-                if (re4_ash_vt_index(wq) >= 0) {
+                if (re4_ash_class(wq)) {
+                    int why = 0;
                     if (re4_ash_add((uintptr_t)w, (uintptr_t)v + k, (uintptr_t)wq, cand, cslot,
-                                    c_x, c_y, c_z, &nc)) {
+                                    c_x, c_y, c_z, &nc, &why)) {
                         cvt[nc - 1] = (uintptr_t)wq;
                         in_mgr++;
+                        LOGF("   Ashley vista dentro de un gestor: clase=%s obj=0x%llx x=%.1f z=%.1f\n",
+                             re4_ash_vt_name((uintptr_t)wq), (unsigned long long)w,
+                             c_x[nc - 1], c_z[nc - 1]);
                     }
                 }
+            }
+        }
+    }
+    // v1.26: red de seguridad. Lo que el censo ha visto como clase "Ashley" tambien cuenta,
+    // aunque la vuelta de arriba se lo haya saltado. Asi, si el censo dice que hay una
+    // cSubAshley delante, esa cSubAshley es candidata SIEMPRE, sin depender de ninguna lista.
+    for (int i = 0; i < g_pc_n; i++) {
+        if (!re4_contains(re4_ash_vt_name(g_pc_vt[i]), "Ashley")) {
+            continue;
+        }
+        for (int k = 0; k < RE4_PC_OBJ && k < g_pc_cnt[i]; k++) {
+            uintptr_t o = g_pc_obj[i][k];
+            int why = 0;
+            if (re4_ash_add(o, 0, g_pc_vt[i], cand, cslot, c_x, c_y, c_z, &nc, &why)) {
+                cvt[nc - 1] = g_pc_vt[i];
+                LOGF("   Ashley (del censo): clase=%s obj=0x%llx x=%.1f z=%.1f\n",
+                     re4_ash_vt_name(g_pc_vt[i]), (unsigned long long)o,
+                     c_x[nc - 1], c_z[nc - 1]);
+            } else if (why != 3) {
+                LOGF("   Ashley (del censo): obj=0x%llx no vale (%s)\n",
+                     (unsigned long long)o, re4_ash_why(why));
             }
         }
     }
@@ -2848,9 +2954,18 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     int asleep = 0;
     for (int i = 0; i < nc; i++) {
         if (cand[i] == g_ash_banned) {
-            LOGF("   Ashley candidata: obj=0x%llx ya se probo y no obedece (se salta)\n",
-                 (unsigned long long)cand[i]);
-            continue;
+            // v1.26: el castigo dura un minuto. Si la escena cambia (o el objeto cambia de
+            // comportamiento) se vuelve a probar, en vez de perder a Ashley para siempre.
+            if (g_ash_ban_tick >= 0 && (g_ash_ticks - g_ash_ban_tick) >= RE4_ASH_BAN_TICKS) {
+                LOGF("   Ashley candidata: obj=0x%llx ya paso su minuto de castigo, se prueba otra vez\n",
+                     (unsigned long long)cand[i]);
+                g_ash_banned = 0;
+                g_ash_ban_tick = -1;
+            } else {
+                LOGF("   Ashley candidata: obj=0x%llx ya se probo y no obedece (se salta)\n",
+                     (unsigned long long)cand[i]);
+                continue;
+            }
         }
         int diff = re4_ash_alive(cand[i], fast);
         if (diff < 0) {
@@ -2960,15 +3075,21 @@ static void *re4_ashley_thread(void *arg) {
     long last_log = -100000;
     long total = (long)RE4_ASH_HZ * 60L * 35L;      // 35 minutos de partida
     for (long i = 0; i < total; i++) {
+        g_ash_ticks = i;
         // v1.24: si el vigilante ha visto que ese objeto no obedece, se suelta aqui (antes de
         // escribir nada mas) y el mando 2 vuelve a Leon en el acto.
         if (g_ash_drop_now) {
             g_ash_drop_now = 0;
             LOGF("\n== ASHLEY: ese objeto no obedece a los empujones. Lo suelto ==\n");
+            LOGF("   escrituras=%lu, de ellas el juego me las reescribio %lu veces\n",
+                 g_ash_writes, g_ash_rewritten);
+            LOGF("   (si las reescrituras son casi todas, el juego devuelve a Ashley a su sitio\n");
+            LOGF("    y el siguiente paso es engancharle el mando dentro de su controlador)\n");
             LOGF("   el mando 2 vuelve a Leon como en la 1.20; sigo buscando otra Ashley cada 8 s\n");
             log_flush();
             notify_step(7, "esa Ashley no responde: mando 2 = Leon otra vez, sigo buscando");
             g_ash_banned = g_ash_obj;
+            g_ash_ban_tick = i;
             g_ash_obj = 0;
             g_ash_on = 0;
             g_ash_have_want = 0;
