@@ -5,13 +5,13 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - sonda de camara";
+attr_public const char *g_pluginDesc = "RE4 coop - camara propia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000010f; // 1.15
+attr_public uint32_t g_pluginVersion = 0x00000110; // 1.16
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.15"
+#define RE4COOP_VER_STR "1.16"
 
 // Archivos de salida: los copias de la PS4 a la PC y me los pasas.
 #ifndef RE4COOP_LOG_PATH
@@ -801,6 +801,20 @@ static uint32_t re4_field_bits(uintptr_t obj, int off) {
     uintptr_t base = addr & ~(uintptr_t)7;
     uint64_t v = re4_rd64((const unsigned char *)(uintptr_t)base);
     return (addr - base) >= 4 ? (uint32_t)(v >> 32) : (uint32_t)v;
+}
+
+// Escribe 4 bytes en un campo del objeto (la mitad de una palabra de 8 bytes).
+// Se usa para mover la camara a mano, igual que se mueve a Leon.
+static void re4_set_field(uintptr_t obj, int off, uint32_t bits) {
+    uintptr_t addr = obj + (uintptr_t)off;
+    uintptr_t base = addr & ~(uintptr_t)7;
+    uint64_t v = re4_rd64((const unsigned char *)(uintptr_t)base);
+    if ((addr - base) >= 4) {
+        v = (v & 0x00000000FFFFFFFFULL) | ((uint64_t)bits << 32);
+    } else {
+        v = (v & 0xFFFFFFFF00000000ULL) | (uint64_t)bits;
+    }
+    *(volatile uint64_t *)(void *)base = v;
 }
 
 // El nodo que SE DIBUJA es cParts, y guarda su propia copia de la posicion. Si al mover
@@ -1812,7 +1826,82 @@ static int re4_det_report(const char *label) {
     return moved;
 }
 
-// Hilo aparte: mide la camara y el codigo que la usa (v1.15).
+// Mover la camara a mano con el stick derecho del mando 2 (opcion "camara propia").
+// Se escribe sobre los dos campos que mas se movieron al girar la camara (+0x50 y +0x54)
+// a 120 pasos por segundo, igual que se hace con la posicion de Leon. Si la imagen en
+// pantalla sigue al stick, ya controlamos la camara; si no, el juego la reescribe cada
+// fotograma y habra que enganchar el codigo que la lee (ver los +0x... del log).
+static void re4_cam_drive(int cam_idx, int slot, int step_no) {
+    if (cam_idx < 0 || cam_idx >= g_cam_n) {
+        LOGF("   camara %d no disponible (solo %d)\n", cam_idx, g_cam_n);
+        log_flush();
+        return;
+    }
+    uintptr_t obj = g_cam_obj[cam_idx];
+    char msg[200];
+    snprintf(msg, sizeof(msg), "AHORA stick DERECHO del mando 2: %d s (camara propia)", RE4COOP_PAD_SECS);
+    notify_step(step_no, msg);
+    re4_sleep(3);
+
+    LOGF("\n== CAMARA PROPIA: %d s con stick derecho (c%d obj=0x%llx) ==\n",
+         RE4COOP_PAD_SECS, cam_idx, (unsigned long long)obj);
+    LOGF("   campos: +0x50 (rx) y +0x54 (ry)\n");
+    re4_log_float("inicio +0x50", re4_bits_to_float(re4_field_bits(obj, 0x50)));
+    re4_log_float("inicio +0x54", re4_bits_to_float(re4_field_bits(obj, 0x54)));
+    LOGF("\n");
+    log_flush();
+
+    int steps = RE4COOP_PAD_HZ * RE4COOP_PAD_SECS;
+    int fast = (re4_usleep(1000) == 0) ? 1 : 0;
+    if (!fast) {
+        LOGF("   aviso: la espera corta no funciona; ire en golpes de 1 s\n");
+        log_flush();
+    }
+    int fails = 0;
+    for (int i = 0; i < steps; i++) {
+        int rx = 0;
+        int ry = 0;
+        if (re4_pad_read_one(slot) == 0) {
+            rx = re4_pad_stick((int)g_pad_buf[slot][RE4_PAD_RX]);
+            ry = re4_pad_stick((int)g_pad_buf[slot][RE4_PAD_RY]);
+        } else {
+            fails++;
+        }
+        if (rx > RE4COOP_PAD_DEAD || rx < -RE4COOP_PAD_DEAD ||
+            ry > RE4COOP_PAD_DEAD || ry < -RE4COOP_PAD_DEAD) {
+            float d0 = ((float)rx / 127.0f) * 0.05f;
+            float d1 = ((float)ry / 127.0f) * 0.05f;
+            uint32_t cur0 = re4_field_bits(obj, 0x50);
+            uint32_t cur1 = re4_field_bits(obj, 0x54);
+            re4_set_field(obj, 0x50, re4_float_to_bits(re4_bits_to_float(cur0) + d0));
+            re4_set_field(obj, 0x54, re4_float_to_bits(re4_bits_to_float(cur1) + d1));
+        }
+        if ((i + 1) % RE4COOP_PAD_HZ == 0) {
+            uint32_t now0 = re4_field_bits(obj, 0x50);
+            uint32_t now1 = re4_field_bits(obj, 0x54);
+            LOGF("   t=%ds rx=%d ry=%d +0x50=", (i + 1) / RE4COOP_PAD_HZ, rx, ry);
+            re4_log_float("v", re4_bits_to_float(now0));
+            LOGF(" +0x54=");
+            re4_log_float("v", re4_bits_to_float(now1));
+            LOGF(" sin_lectura=%d\n", fails);
+            log_flush();
+            fails = 0;
+        }
+        if (fast) {
+            re4_usleep(1000000u / (unsigned int)RE4COOP_PAD_HZ);
+        } else if (((i + 1) % RE4COOP_PAD_HZ) == 0) {
+            re4_sleep(1);
+        }
+    }
+    LOGF("   final +0x50=");
+    re4_log_float("v", re4_bits_to_float(re4_field_bits(obj, 0x50)));
+    LOGF(" +0x54=");
+    re4_log_float("v", re4_bits_to_float(re4_field_bits(obj, 0x54)));
+    LOGF("\n");
+    log_flush();
+}
+
+// Hilo aparte: mide la camara y el codigo que la usa (v1.16).
 static void *re4_scan_thread(void *arg) {
     (void)arg;
 
@@ -1918,7 +2007,7 @@ static void *re4_scan_thread(void *arg) {
 
     // Fase 4: quien usa esos datos en el codigo del juego.
     LOGF("\n== QUIEN USA LA CAMARA EN EL CODIGO ==\n");
-    for (int i = 0; i < ncam && i < 4; i++) {
+    for (int i = 0; i < ncam; i++) {
         char lab[48];
         snprintf(lab, sizeof(lab), "la ranura de la camara c%d", i);
         re4_find_refs(g_cam_slot[i], lab);
@@ -1946,6 +2035,8 @@ static void *re4_scan_thread(void *arg) {
             snprintf(m2, sizeof(m2), "mando 2 en handle %d. Ahora lo mueves tu", g_pad_handle[slot]);
             notify_step(12, m2);
             re4_pad_drive(leon_obj, best.off, second.valid ? second.off : -1, parts, slot, 13);
+            int cam_idx = (g_cam_n >= 7) ? 6 : (g_cam_n - 1);
+            re4_cam_drive(cam_idx, slot, 14);
             if (g_pad_close != NULL) {
                 for (int k = 0; k < g_pad_n; k++) {
                     if (g_pad_owned[k]) {
@@ -1964,7 +2055,7 @@ static void *re4_scan_thread(void *arg) {
         re4_close(g_probe_fd);
         g_probe_fd = -1;
     }
-    notify_step(14, "terminado. Copia re4coop_scan.txt y re4coop_log.txt");
+    notify_step(15, "terminado. Copia re4coop_scan.txt y re4coop_log.txt");
     return NULL;
 }
 
