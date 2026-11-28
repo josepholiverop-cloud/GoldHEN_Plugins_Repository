@@ -7,11 +7,18 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000112; // 1.18
+attr_public uint32_t g_pluginVersion = 0x00000113; // 1.19
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.18"
+#define RE4COOP_VER_STR "1.19"
+
+// v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
+// pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
+// se juega. Ponlo a 0 solo si algun dia hay que volver a medir cosas.
+#ifndef RE4COOP_GAME_MODE
+#define RE4COOP_GAME_MODE 1
+#endif
 
 // Archivos de salida: los copias de la PS4 a la PC y me los pasas.
 #ifndef RE4COOP_LOG_PATH
@@ -900,6 +907,8 @@ static int g_pad_n;
 #define RE4_PAD_LY    0x05
 #define RE4_PAD_RX    0x06
 #define RE4_PAD_RY    0x07
+#define RE4_PAD_L2    0x08  // gatillo izquierdo, de 0 a 255 (apuntar)
+#define RE4_PAD_R2    0x09  // gatillo derecho, de 0 a 255 (disparar)
 
 static unsigned char g_pad_buf[RE4_PAD_MAX][RE4_PAD_BYTES];
 
@@ -1929,6 +1938,7 @@ static int g_hook_handle = -1;      // handle del mando 2 (el que manda ahora)
 static unsigned long g_hook_calls;  // veces que el juego pidio el mando
 static unsigned long g_hook_used;   // veces que fueron los datos del mando 2
 static unsigned char g_hook_p2[RE4_PAD_BYTES];
+static int g_hook_btn_logs;         // unas pocas lineas con los botones del mando 2
 
 // ¿El mando 2 esta tocando algo? Si esta quieto se deja pasar el mando 1 tal cual, asi
 // el mando 1 no se queda sin respuesta cuando no se usa el segundo.
@@ -1975,6 +1985,20 @@ static void re4_hook_merge(int handle, void *data) {
     __builtin_memcpy(&b2, g_hook_p2 + RE4_PAD_BTN, 4);
     b1 |= b2;
     __builtin_memcpy(d + RE4_PAD_BTN, &b1, 4);
+    // Los gatillos van aparte de los botones (+0x08 y +0x09, de 0 a 255) y RE4 los usa para
+    // apuntar y disparar: sin copiarlos se podia andar pero no apuntar. Se coge el que este
+    // mas apretado de los dos mandos.
+    if (g_hook_p2[RE4_PAD_L2] > d[RE4_PAD_L2]) {
+        d[RE4_PAD_L2] = g_hook_p2[RE4_PAD_L2];
+    }
+    if (g_hook_p2[RE4_PAD_R2] > d[RE4_PAD_R2]) {
+        d[RE4_PAD_R2] = g_hook_p2[RE4_PAD_R2];
+    }
+    if (b2 != 0 && g_hook_btn_logs < 8) {
+        g_hook_btn_logs++;
+        LOGF("   botones del mando 2: 0x%08x (L2=%d R2=%d)\n", (unsigned int)b2,
+             (int)g_hook_p2[RE4_PAD_L2], (int)g_hook_p2[RE4_PAD_R2]);
+    }
     g_hook_used++;
 }
 
@@ -2042,6 +2066,54 @@ static int re4_hook_patch(uintptr_t want, uintptr_t mine, const char *label) {
     }
     LOGF("   %s: aparece %d vez(ces), cambiado %d\n", label, found, done);
     return done;
+}
+
+// Cuenta en cuantos sitios del juego sigue estando el puntero original (sin tocar nada).
+static int re4_hook_count(uintptr_t want) {
+    int found = 0;
+    for (int s = 0; s < g_nseg; s++) {
+        Seg *sg = &g_seg[s];
+        if (sg->p == NULL || sg->n < 8) {
+            continue;
+        }
+        uint64_t lo = (uint64_t)(uintptr_t)sg->p;
+        uint64_t hi = lo + (uint64_t)sg->n;
+        for (uint64_t a = lo; a + 8 <= hi; a += 8) {
+            if (*(volatile uint64_t *)(uintptr_t)a == (uint64_t)want) {
+                found++;
+            }
+        }
+    }
+    return found;
+}
+
+// v1.19: mientras juegas, cada 20 s mira si el juego ha vuelto a poner su puntero (al cargar
+// una partida o al reiniciar el nivel puede pasar). Si lo ha hecho, se engancha otra vez.
+// No molesta con avisos en pantalla: solo escribe en el log una linea de vez en cuando.
+static void re4_hook_keep(void) {
+    int fast = (re4_usleep(1000) == 0) ? 1 : 0;
+    for (int t = 0; t < 900; t++) {          // media hora de partida
+        if (fast) {
+            re4_usleep(20000000u);
+        } else {
+            re4_sleep(20);
+        }
+        if (g_pad_read == NULL) {
+            continue;
+        }
+        int left = re4_hook_count((uintptr_t)g_pad_read);
+        if (left > 0) {
+            int n = re4_hook_patch((uintptr_t)g_pad_read, (uintptr_t)&re4_pad_hook, "scePadReadState");
+            LOGF("   el juego habia puesto su puntero otra vez (%d sitio(s)): enganchado de nuevo (%d)\n",
+                 left, n);
+            log_flush();
+        }
+        if ((t % 3) == 2) {
+            LOGF("   sigue en pie: el juego ha leido el mando %lu vez(ces), %lu con el 2\n",
+                 g_hook_calls, g_hook_used);
+            log_flush();
+        }
+    }
 }
 
 // Engancha el mando 2 a la entrada del juego. Devuelve cuantos punteros se cambiaron.
@@ -2136,9 +2208,45 @@ static void *re4_scan_thread(void *arg) {
 
     g_probe_fd = re4_open(RE4COOP_PROBE_PATH, RE4_O_WRONLY | RE4_O_CREAT | RE4_O_TRUNC, 0777);
     log_open(RE4COOP_SCAN_PATH);
-    LOGF("==== re4coop v" RE4COOP_VER_STR " mando 2 por la entrada del juego ====\nbuild: %s\nprobe_fd=%d scan_fd=%d\n",
+    LOGF("==== re4coop v" RE4COOP_VER_STR " modo juego: el mando 2 juega ====\nbuild: %s\nprobe_fd=%d scan_fd=%d\n",
          BUILD_ID, g_probe_fd, g_fd);
     log_flush();
+
+#if RE4COOP_GAME_MODE
+    // v1.19: nada de fases. Se abre el mando 2, se engancha a la entrada del juego y a jugar.
+    // El reconocimiento de abajo sigue en el archivo (por si hace falta medir algo), pero ya
+    // no se ejecuta.
+    {
+        notify_step(2, "re4coop v" RE4COOP_VER_STR ": buscando el mando 2...");
+        int npads = re4_pad_open_all();
+        LOGF("\n== MODO JUEGO: mandos abiertos %d ==\n", npads);
+        log_flush();
+        int slot = -1;
+        for (int tries = 0; tries < 6 && slot < 0; tries++) {
+            slot = re4_pad_probe(3, 5);
+            if (slot < 0) {
+                LOGF("   intento %d: todavia no vi el mando 2, lo repito\n", tries + 1);
+                log_flush();
+            }
+        }
+        if (slot >= 0 && re4_inp_redirect(slot, 4) > 0) {
+            notify_step(5, "LISTO: juega con el MANDO 2 (el 1 tambien vale)");
+            re4_hook_keep();
+        } else if (slot >= 0) {
+            notify_step(6, "no pude enganchar el mando 2: queda anotado en el log");
+            re4_sleep(3);
+        } else {
+            notify_step(6, "no vi el mando 2: queda anotado en el log");
+            re4_sleep(3);
+        }
+        log_close();
+        if (g_probe_fd >= 0) {
+            re4_close(g_probe_fd);
+            g_probe_fd = -1;
+        }
+        return NULL;
+    }
+#endif
 
     notify_step(7, "entra a tu partida: empiezo en cuanto te vea");
     re4_sleep(RE4COOP_FIRST_SCAN_SECS);
