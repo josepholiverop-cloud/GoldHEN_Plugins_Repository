@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000118; // 1.24
+attr_public uint32_t g_pluginVersion = 0x00000119; // 1.25
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.24"
+#define RE4COOP_VER_STR "1.25"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2224,6 +2224,21 @@ static void re4_hook_keep(void) {
 // La 1.24: Leon se localiza tambien en modo juego (sus dos ranuras conocidas), solo se acepta
 // un muñeco que se mueva solo o que este pegado a Leon, y un vigilante suelta a Ashley y
 // devuelve el mando 2 a Leon si en 3 s de empujones no se ha movido.
+//
+// LO QUE SALIO MAL EN LA v1.24 (esto es lo que arregla la 1.25):
+//   - El log de la 1.24 es el de la 1.23 en lo que importa: SIEMPRE la misma candidata
+//     (slot=0xeb90e8 obj=0x20d0040a0, x=0 y=0 z=448, cambia=0) en todas las busquedas, y
+//     d_leon entre 81.000 y 116.000. Quieta, sin cambiar ni un byte y a mas de 80.000 de
+//     Leon: eso no es "una Ashley dormida", es el MOLDE de la clase guardado en el eboot.
+//     La Ashley que anda por la escena NO es de la clase cPlAshley: en RE4 cPlAshley es la
+//     Ashley JUGABLE (la parte en la que la llevas tu sola) y la que te sigue todo el juego
+//     es un personaje "sub", de la familia cSub (cSubAshley / cSubChar).
+//   - Como el buscador solo aceptaba la tabla de cPlAshley, a la de verdad no la podia ver
+//     por mucho que la tuviera delante. Y sin candidata viva, el mando 2 se quedaba con Leon.
+// La 1.25: se aceptan TODAS las clases con "Ashley" en el nombre (cPlAshley, cSubAshley y las
+// que salgan), se apunta en el log que personajes hay de verdad en la escena (censo, con su
+// direccion) y, para no volver a ciegas, se vuelca la memoria del objeto cuando las
+// coordenadas no tienen sentido.
 #define RE4_ASH_HZ    120
 #define RE4_ASH_SPEED 1100.0f
 #define RE4_ASH_DEAD  30
@@ -2246,6 +2261,160 @@ static float g_ash_push_x0;        // donde empezo el tramo de empujones
 static float g_ash_push_z0;
 static int g_ash_push_fails;       // tramos de 1 s en los que no se movio nada
 static int g_ash_drop_now;         // hay que soltarla al principio de la vuelta
+
+// ---- v1.25: todas las clases "Ashley" y un censo de los personajes de la escena ----
+#define RE4_ASH_VT_MAX 8
+static uintptr_t g_ash_vts[RE4_ASH_VT_MAX];   // cPlAshley, cSubAshley, ...
+static int g_ash_nvts;
+static uintptr_t g_ash_pick_vt;               // la clase de la candidata elegida
+
+#define RE4_PC_MAX 14
+#define RE4_PC_OBJ 4
+static uintptr_t g_pc_vt[RE4_PC_MAX];         // tablas de las clases de personaje
+static int g_pc_n;
+static uintptr_t g_pc_obj[RE4_PC_MAX][RE4_PC_OBJ];
+static int g_pc_cnt[RE4_PC_MAX];
+
+static int re4_ash_ok(uintptr_t a, size_t len);
+static float re4_distf(float dx, float dz);
+
+static const char *re4_ash_vt_name(uintptr_t vt) {
+    int ci = re4_find_cen((uint64_t)vt);
+    if (ci < 0 || g_cen[ci].name < 0) {
+        return "?";
+    }
+    return re4_cen_name(ci);
+}
+
+// Todas las clases cuyo nombre lleva "Ashley" (cPlAshley y cSubAshley, normalmente).
+static void re4_ash_vts_init(void) {
+    g_ash_nvts = 0;
+    for (int i = 0; i < g_ncen && g_ash_nvts < RE4_ASH_VT_MAX; i++) {
+        if (g_cen[i].name < 0) {
+            continue;
+        }
+        if (!re4_contains(re4_cen_name(i), "Ashley")) {
+            continue;
+        }
+        uintptr_t a = g_cen[i].addr;
+        int dup = 0;
+        for (int k = 0; k < g_ash_nvts; k++) {
+            if (g_ash_vts[k] == a) {
+                dup = 1;
+            }
+        }
+        if (!dup) {
+            g_ash_vts[g_ash_nvts++] = a;
+        }
+    }
+}
+
+static int re4_ash_vt_index(uint64_t vt) {
+    for (int i = 0; i < g_ash_nvts; i++) {
+        if ((uint64_t)g_ash_vts[i] == vt) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Censo: las clases de personaje (cPl* y cSub*) que este juego tiene de verdad.
+static void re4_pc_init(void) {
+    g_pc_n = 0;
+    for (int i = 0; i < g_ncen && g_pc_n < RE4_PC_MAX; i++) {
+        if (g_cen[i].name < 0) {
+            continue;
+        }
+        const char *nm = re4_cen_name(i);
+        if (!re4_contains(nm, "cPl") && !re4_contains(nm, "cSub")) {
+            continue;
+        }
+        uintptr_t a = g_cen[i].addr;
+        int dup = 0;
+        for (int k = 0; k < g_pc_n; k++) {
+            if (g_pc_vt[k] == a) {
+                dup = 1;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        g_pc_vt[g_pc_n] = a;
+        g_pc_cnt[g_pc_n] = 0;
+        for (int k = 0; k < RE4_PC_OBJ; k++) {
+            g_pc_obj[g_pc_n][k] = 0;
+        }
+        g_pc_n++;
+    }
+}
+
+static void re4_pc_reset(void) {
+    for (int i = 0; i < g_pc_n; i++) {
+        g_pc_cnt[i] = 0;
+        for (int k = 0; k < RE4_PC_OBJ; k++) {
+            g_pc_obj[i][k] = 0;
+        }
+    }
+}
+
+static void re4_pc_note(uint64_t vt, uintptr_t obj) {
+    for (int i = 0; i < g_pc_n; i++) {
+        if ((uint64_t)g_pc_vt[i] != vt) {
+            continue;
+        }
+        for (int k = 0; k < RE4_PC_OBJ && k < g_pc_cnt[i]; k++) {
+            if (g_pc_obj[i][k] == obj) {
+                return;     // ya visto
+            }
+        }
+        if (g_pc_cnt[i] < RE4_PC_OBJ) {
+            g_pc_obj[i][g_pc_cnt[i]] = obj;
+        }
+        g_pc_cnt[i]++;
+        return;
+    }
+}
+
+static void re4_pc_classes_log(void) {
+    LOGF("   clases de personaje que vigilo (%d):", g_pc_n);
+    for (int i = 0; i < g_pc_n; i++) {
+        LOGF(" %s", re4_ash_vt_name(g_pc_vt[i]));
+    }
+    LOGF("\n");
+}
+
+// Lo que hay de verdad ahora mismo: "personaje cSubAshley: 2 0x... 0x...". Si no sale
+// ninguna linea, en esa escena no hay ningun personaje de esas clases.
+static void re4_pc_report(int have_leon, float lx, float lz) {
+    int any = 0;
+    for (int i = 0; i < g_pc_n; i++) {
+        if (g_pc_cnt[i] == 0) {
+            continue;
+        }
+        any = 1;
+        LOGF("   personaje %s: %d\n", re4_ash_vt_name(g_pc_vt[i]), g_pc_cnt[i]);
+        for (int k = 0; k < RE4_PC_OBJ && k < g_pc_cnt[i]; k++) {
+            uintptr_t o = g_pc_obj[i][k];
+            float x = 0.0f;
+            float y = 0.0f;
+            float z = 0.0f;
+            float d = -1.0f;
+            if (re4_ash_ok(o, 0x48)) {
+                x = re4_bits_to_float(re4_field_bits(o, 0x24));
+                y = re4_bits_to_float(re4_field_bits(o, 0x28));
+                z = re4_bits_to_float(re4_field_bits(o, 0x44));
+                if (have_leon) {
+                    d = re4_distf(x - lx, z - lz);
+                }
+            }
+            LOGF("      0x%llx x=%.0f y=%.0f z=%.0f d_leon=%.0f\n",
+                 (unsigned long long)o, x, y, z, d);
+        }
+    }
+    if (!any) {
+        LOGF("   personajes: ninguno de esas clases apuntado por el juego en este momento\n");
+    }
+}
 
 static float re4_absf(float v) {
     return v < 0.0f ? -v : v;
@@ -2539,14 +2708,38 @@ static uintptr_t re4_leon_known(void) {
 // tabla de cPlAshley, es una candidata. Despues se queda con la que cambia sola (la viva).
 // Segunda vuelta: si el objeto es un gestor del juego (cMgr, cPlayer, cSub...), se mira dentro
 // de el por si Ashley esta apuntada ahi y no en una ranura suelta.
+// Cuando una clase nueva aparece con coordenadas que no cuadran, se vuelca tal cual lo que
+// hay en los campos que usamos como posicion. Asi el log dice donde esta de verdad x, y, z
+// sin tener que adivinar en otra version.
+static void re4_ash_dump(uintptr_t obj) {
+    if (!re4_ash_ok(obj, 0x60) || !re4_ash_ok(obj, 0xb8)) {
+        LOGF(" (no se puede leer)\n");
+        return;
+    }
+    LOGF(" +0x20=%.2f +0x24=%.2f +0x28=%.2f +0x2c=%.2f +0x40=%.2f +0x44=%.2f +0x48=%.2f +0x4c=%.2f +0xb4=%.3f\n",
+         re4_bits_to_float(re4_field_bits(obj, 0x20)),
+         re4_bits_to_float(re4_field_bits(obj, 0x24)),
+         re4_bits_to_float(re4_field_bits(obj, 0x28)),
+         re4_bits_to_float(re4_field_bits(obj, 0x2c)),
+         re4_bits_to_float(re4_field_bits(obj, 0x40)),
+         re4_bits_to_float(re4_field_bits(obj, 0x44)),
+         re4_bits_to_float(re4_field_bits(obj, 0x48)),
+         re4_bits_to_float(re4_field_bits(obj, 0x4c)),
+         re4_bits_to_float(re4_field_bits(obj, 0xb4)));
+}
+
 static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
+    (void)vt;
     uintptr_t cand[RE4_ASH_MAXC];
     uintptr_t cslot[RE4_ASH_MAXC];
+    uintptr_t cvt[RE4_ASH_MAXC];
     float c_x[RE4_ASH_MAXC];
     float c_y[RE4_ASH_MAXC];
     float c_z[RE4_ASH_MAXC];
     int nc = 0;
+    int dumps = 0;
     long tried = 0;
+    re4_pc_reset();
     long lookups = 0;
     long probes0 = g_ash_probes;
     int in_mgr = 0;
@@ -2582,9 +2775,19 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
                 continue;
             }
             uint64_t q = *(volatile uint64_t *)(uintptr_t)v;
-            if (q == (uint64_t)vt) {
-                re4_ash_add((uintptr_t)v, (uintptr_t)(b + off), vt, cand, cslot,
-                            c_x, c_y, c_z, &nc);
+            re4_pc_note(q, (uintptr_t)v);
+            if (re4_ash_vt_index(q) >= 0) {
+                // v1.25: cualquier clase con "Ashley" vale. cPlAshley es la jugable; la que
+                // te sigue en la campana es de la familia cSub, y por eso la 1.24 no la veia.
+                if (re4_ash_add((uintptr_t)v, (uintptr_t)(b + off), (uintptr_t)q, cand, cslot,
+                                c_x, c_y, c_z, &nc)) {
+                    cvt[nc - 1] = (uintptr_t)q;
+                } else if (dumps < 3) {
+                    dumps++;
+                    LOGF("   Ashley: objeto 0x%llx de la clase %s con coordenadas raras:",
+                         (unsigned long long)v, re4_ash_vt_name((uintptr_t)q));
+                    re4_ash_dump((uintptr_t)v);
+                }
                 continue;
             }
             // Segunda vuelta: ¿el objeto es un gestor? Entonces se mira dentro de el.
@@ -2616,15 +2819,20 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
                 if (!re4_ash_page_ok((uintptr_t)w & ~(uintptr_t)0xfff)) {
                     continue;
                 }
-                if (*(volatile uint64_t *)(uintptr_t)w == (uint64_t)vt) {
-                    in_mgr += re4_ash_add((uintptr_t)w, (uintptr_t)v + k, vt, cand, cslot,
-                                          c_x, c_y, c_z, &nc);
+                uint64_t wq = *(volatile uint64_t *)(uintptr_t)w;
+                if (re4_ash_vt_index(wq) >= 0) {
+                    if (re4_ash_add((uintptr_t)w, (uintptr_t)v + k, (uintptr_t)wq, cand, cslot,
+                                    c_x, c_y, c_z, &nc)) {
+                        cvt[nc - 1] = (uintptr_t)wq;
+                        in_mgr++;
+                    }
                 }
             }
         }
     }
     LOGF("   Ashley: %ld punteros mirados, %ld gestores, %ld paginas probadas, %d candidatas (%d dentro de un gestor)\n",
          tried, lookups, g_ash_probes - probes0, nc, in_mgr);
+    re4_pc_report(have_leon, lx, lz);
     if (nc == 0) {
         return 0;
     }
@@ -2649,9 +2857,9 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
             continue;
         }
         float d = have_leon ? re4_distf(c_x[i] - lx, c_z[i] - lz) : -1.0f;
-        LOGF("   Ashley candidata: slot=0x%llx obj=0x%llx x=%.1f y=%.1f z=%.1f cambia=%d d_leon=%.0f\n",
-             (unsigned long long)cslot[i], (unsigned long long)cand[i],
-             c_x[i], c_y[i], c_z[i], diff, d);
+        LOGF("   Ashley candidata: clase=%s slot=0x%llx obj=0x%llx x=%.1f y=%.1f z=%.1f cambia=%d d_leon=%.0f\n",
+             re4_ash_vt_name(cvt[i]), (unsigned long long)cslot[i],
+             (unsigned long long)cand[i], c_x[i], c_y[i], c_z[i], diff, d);
         if (have_leon && d > RE4_ASH_NEAR) {
             LOGF("      descartada: a %.0f de Leon, demasiado lejos para ser ella\n", d);
             continue;
@@ -2696,8 +2904,10 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
         LOGF("   Ashley: ninguna utilizable ahora (el mando 2 sigue con Leon, como en la 1.20)\n");
         return 0;
     }
-    LOGF("   Ashley elegida: slot=0x%llx obj=0x%llx (d_leon=%.0f)\n",
-         (unsigned long long)cslot[best], (unsigned long long)cand[best], best_d);
+    LOGF("   Ashley elegida: clase=%s slot=0x%llx obj=0x%llx (d_leon=%.0f)\n",
+         re4_ash_vt_name(cvt[best]), (unsigned long long)cslot[best],
+         (unsigned long long)cand[best], best_d);
+    g_ash_pick_vt = cvt[best];
     return cand[best];
 }
 
@@ -2718,12 +2928,23 @@ static void *re4_ashley_thread(void *arg) {
     (void)arg;
     int fast = (re4_usleep(1000) == 0) ? 1 : 0;
     g_ash_vt = re4_vtable_of_class("cPlAshley");
-    LOGF("\n== ASHLEY: la clase cPlAshley %s (vtable 0x%llx) ==\n",
-         g_ash_vt != 0 ? "existe" : "NO aparece en este juego (no habra mando 2 para ella)",
-         (unsigned long long)g_ash_vt);
+    re4_ash_vts_init();
+    re4_pc_init();
+    LOGF("\n== ASHLEY: %d clase(s) con \"Ashley\" en el nombre (cPlAshley 0x%llx) ==\n",
+         g_ash_nvts, (unsigned long long)g_ash_vt);
+    for (int i = 0; i < g_ash_nvts; i++) {
+        LOGF("   Ashley: clase %s vtable 0x%llx\n",
+             re4_ash_vt_name(g_ash_vts[i]), (unsigned long long)g_ash_vts[i]);
+    }
+    re4_pc_classes_log();
     log_flush();
-    if (g_ash_vt == 0) {
+    if (g_ash_nvts == 0) {
+        LOGF("   Ashley: este juego no tiene ninguna clase con ese nombre\n");
+        log_flush();
         return NULL;
+    }
+    if (g_ash_vt == 0) {
+        g_ash_vt = g_ash_vts[0];
     }
     // v1.24: Leon tambien se busca en modo juego (sus dos ranuras conocidas). Saber donde
     // esta sirve para no enganchar una Ashley de pega que este en la otra punta del mapa.
@@ -2771,6 +2992,7 @@ static void *re4_ashley_thread(void *arg) {
                 uintptr_t o = re4_ashley_find(g_ash_vt, fast);
                 if (o != 0) {
                     g_ash_obj = o;
+                    g_ash_vt = g_ash_pick_vt;
                     g_ash_on = 1;
                     g_ash_have_want = 0;
                     float x = re4_bits_to_float(re4_field_bits(o, 0x24));
