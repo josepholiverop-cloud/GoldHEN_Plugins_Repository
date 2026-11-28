@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000011a; // 1.26
+attr_public uint32_t g_pluginVersion = 0x0000011b; // 1.27
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.26"
+#define RE4COOP_VER_STR "1.27"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2252,6 +2252,12 @@ static void re4_hook_keep(void) {
 // lista hecha al arrancar), y ademas lo que el censo ve como clase "Ashley" se prueba como
 // candidato por su cuenta, sin depender de ninguna lista. Cada objeto que se descarta escribe
 // en el log por que, y cada objeto que vale escribe una linea "Ashley vista en la escena".
+// LO QUE DIJO LA PRUEBA DE LA 1.26: el mando 2 la GIRA (el campo del angulo +0xb4 obedece y
+// se queda girado) pero NO la MUEVE. Se escribio +0x24/+0x44 miles de veces, el juego
+// reescribio casi la mitad, y en un segundo de empujones se movio entre 0.4 y 15 unidades en
+// vez de 1100. O sea: esas dos no son "su sitio", son una copia que el juego recalcula en
+// cada frame; el sitio de verdad esta en otro campo del mismo objeto. La 1.27 vuelca el
+// objeto, busca copias exactas de su X y su Z, y las prueba una por una.
 #define RE4_ASH_HZ    120
 #define RE4_ASH_SPEED 1100.0f
 #define RE4_ASH_DEAD  30
@@ -2805,6 +2811,144 @@ static void re4_ash_dump(uintptr_t obj) {
          re4_bits_to_float(re4_field_bits(obj, 0xb4)));
 }
 
+// ---- v1.27: buscar OTRA copia de su posicion y probarlas ----
+//
+// La 1.26 demostro dos cosas a la vez: el mando 2 GIRA a Ashley (el angulo +0xb4 obedece y
+// se queda) pero no la mueve. Se escribio +0x24/+0x44 miles de veces, el juego reescribio
+// casi la mitad, y en un segundo de empujones se movio entre 0.4 y 15 unidades en vez de
+// 1100. Conclusion: +0x24/+0x44 no son "su sitio", son una copia que el juego recalcula en
+// cada frame; el sitio de verdad esta en otro campo del mismo objeto.
+// Lo que hace la 1.27: vuelca el objeto, busca campos que valgan exactamente lo mismo que su
+// X y su Z (con la misma separacion que la pareja conocida) y los prueba uno por uno mientras
+// el stick izquierdo del mando 2 este empujando. Si una copia obedece, Ashley anda.
+// Ademas deja en el log que campos cambian solos mientras ella anda: con eso se ve donde
+// guarda el juego su velocidad y su destino, sin tener que adivinar en otra version.
+#define RE4_ASH_MAP_BYTES 0x200
+#define RE4_ASH_COPY_MAX  4
+
+static uint32_t g_ash_map[RE4_ASH_MAP_BYTES / 4];
+static int g_ash_map_ok;
+static uintptr_t g_ash_copy_off[RE4_ASH_COPY_MAX];
+static int g_ash_copy_str[RE4_ASH_COPY_MAX];
+static int g_ash_ncopies;
+static int g_ash_copy_i;
+static unsigned long g_ash_copy_writes;
+static unsigned long g_ash_copy_moves;    // veces que la copia movio a Ashley de verdad
+
+static float re4_ash_f(uintptr_t obj, int off) {
+    return re4_bits_to_float(re4_field_bits(obj, off));
+}
+
+// Vuelca los primeros 0x200 bytes del objeto, en hexadecimal y en float, para poder leer a
+// mano en el log donde esta cada cosa.
+static void re4_ash_map_log(uintptr_t obj) {
+    if (!re4_ash_ok(obj, RE4_ASH_MAP_BYTES)) {
+        LOGF("   (el mapa de campos de Ashley no se puede leer)\n");
+        return;
+    }
+    LOGF("   mapa de Ashley: +0x000 a +0x%03x, 8 campos por linea (hex(float))\n",
+         RE4_ASH_MAP_BYTES - 4);
+    for (int base = 0; base < RE4_ASH_MAP_BYTES; base += 0x20) {
+        LOGF("   +0x%03x:", base);
+        for (int k = 0; k < 8; k++) {
+            uint32_t v = re4_field_bits(obj, base + k * 4);
+            LOGF(" %08x(%.1f)", v, re4_bits_to_float(v));
+        }
+        LOGF("\n");
+    }
+}
+
+// Busca campos que valgan lo mismo que su X y, separados por la misma distancia que la pareja
+// conocida, lo mismo que su Z. Cada uno es una copia de la posicion y se probara al empujar.
+static void re4_ash_map_scan(uintptr_t obj, float cx, float cz) {
+    static const int strides[3] = {0x20, 0x18, 0x08};
+    g_ash_ncopies = 0;
+    g_ash_copy_i = 0;
+    if (!re4_ash_ok(obj, RE4_ASH_MAP_BYTES)) {
+        LOGF("   copias: no se puede leer el objeto\n");
+        return;
+    }
+    for (int s = 0; s < 3; s++) {
+        int st = strides[s];
+        for (int off = 0; off + st < RE4_ASH_MAP_BYTES; off += 4) {
+            if (off == 0x24 && st == 0x20) {
+                continue;                  // esta es la de siempre
+            }
+            float v = re4_ash_f(obj, off);
+            if (!(re4_absf(v - cx) <= 1.5f)) {
+                continue;
+            }
+            float w = re4_ash_f(obj, off + st);
+            if (!(re4_absf(w - cz) <= 1.5f)) {
+                continue;
+            }
+            LOGF("   COPIA de la posicion: +0x%03x=%.1f  +0x%03x=%.1f\n", off, v, off + st, w);
+            if (g_ash_ncopies < RE4_ASH_COPY_MAX) {
+                g_ash_copy_off[g_ash_ncopies] = (uintptr_t)off;
+                g_ash_copy_str[g_ash_ncopies] = st;
+                g_ash_ncopies++;
+            }
+        }
+    }
+    if (g_ash_ncopies == 0) {
+        LOGF("   copias: ninguna en los primeros 0x%x bytes (la de siempre es +0x24/+0x44)\n",
+             RE4_ASH_MAP_BYTES);
+    } else {
+        LOGF("   copias: %d. Se probaran una por una al empujar el stick izquierdo\n",
+             g_ash_ncopies);
+    }
+}
+
+// La copia que se esta probando ahora. Devuelve 0 si no hay ninguna.
+static int re4_ash_copy_now(uintptr_t *px, uintptr_t *pz) {
+    if (g_ash_ncopies <= 0) {
+        return 0;
+    }
+    if (g_ash_copy_i < 0 || g_ash_copy_i >= g_ash_ncopies) {
+        g_ash_copy_i = 0;
+    }
+    if (px != NULL) {
+        *px = g_ash_copy_off[g_ash_copy_i];
+    }
+    if (pz != NULL) {
+        *pz = g_ash_copy_off[g_ash_copy_i] + (uintptr_t)g_ash_copy_str[g_ash_copy_i];
+    }
+    return 1;
+}
+
+// Cada 5 s: que campos del objeto han cambiado solos. Ahi se ve donde lleva el juego su
+// movimiento (velocidad, destino, estado) sin tener que adivinarlo.
+static void re4_ash_map_diff(uintptr_t obj) {
+    if (!re4_ash_ok(obj, RE4_ASH_MAP_BYTES)) {
+        return;
+    }
+    if (!g_ash_map_ok) {
+        for (int i = 0; i < RE4_ASH_MAP_BYTES / 4; i++) {
+            g_ash_map[i] = re4_field_bits(obj, i * 4);
+        }
+        g_ash_map_ok = 1;
+        return;
+    }
+    int n = 0;
+    int shown = 0;
+    for (int i = 0; i < RE4_ASH_MAP_BYTES / 4; i++) {
+        uint32_t v = re4_field_bits(obj, i * 4);
+        if (v == g_ash_map[i]) {
+            continue;
+        }
+        n++;
+        if (shown < 6) {
+            LOGF("   cambia +0x%03x: %08x(%.1f) -> %08x(%.1f)\n", i * 4,
+                 g_ash_map[i], re4_bits_to_float(g_ash_map[i]), v, re4_bits_to_float(v));
+            shown++;
+        }
+        g_ash_map[i] = v;
+    }
+    if (n > 0) {
+        LOGF("   %d campo(s) de Ashley cambiados solos desde la ultima vez\n", n);
+    }
+}
+
 static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     (void)vt;
     uintptr_t cand[RE4_ASH_MAXC];
@@ -3083,6 +3227,8 @@ static void *re4_ashley_thread(void *arg) {
             LOGF("\n== ASHLEY: ese objeto no obedece a los empujones. Lo suelto ==\n");
             LOGF("   escrituras=%lu, de ellas el juego me las reescribio %lu veces\n",
                  g_ash_writes, g_ash_rewritten);
+            LOGF("   copias de la posicion: %d; se probaron hasta la %d; escrituras en copias=%lu; obedecieron %lu vez(ces)\n",
+                 g_ash_ncopies, g_ash_copy_i + 1, g_ash_copy_writes, g_ash_copy_moves);
             LOGF("   (si las reescrituras son casi todas, el juego devuelve a Ashley a su sitio\n");
             LOGF("    y el siguiente paso es engancharle el mando dentro de su controlador)\n");
             LOGF("   el mando 2 vuelve a Leon como en la 1.20; sigo buscando otra Ashley cada 8 s\n");
@@ -3121,6 +3267,11 @@ static void *re4_ashley_thread(void *arg) {
                     LOGF("\n== ASHLEY ENCONTRADA: obj=0x%llx x=%.1f z=%.1f ==\n",
                          (unsigned long long)o, x, z);
                     LOGF("   desde ahora el mando 2 NO toca a Leon: Leon es solo del mando 1\n");
+                    log_flush();
+                    re4_ash_map_log(o);
+                    re4_ash_map_scan(o, x, z);
+                    g_ash_map_ok = 0;
+                    re4_ash_map_diff(o);          // foto inicial para ver que cambia luego
                     log_flush();
                     notify_step(7, "ASHLEY ya es tuya: muevela con el stick IZQUIERDO del mando 2");
                 } else {
@@ -3185,14 +3336,29 @@ static void *re4_ashley_thread(void *arg) {
                         g_ash_push_x0 = cx;
                         g_ash_push_z0 = cz;
                         if (mv < RE4_ASH_PUSH_MIN) {
-                            g_ash_push_fails++;
-                            LOGF("   Ashley: solo se movio %.1f en 1 s de empujones (aviso %d de 3)\n",
-                                 mv, g_ash_push_fails);
-                            log_flush();
-                            if (g_ash_push_fails >= 3) {
-                                g_ash_drop_now = 1;
+                            // v1.27: si hay mas de una copia de la posicion, se prueba la
+                            // siguiente antes de darla por perdida.
+                            if (g_ash_ncopies > 0 && g_ash_copy_i + 1 < g_ash_ncopies) {
+                                g_ash_copy_i++;
+                                LOGF("   Ashley: con la copia +0x%03x se movio %.1f; pruebo la copia %d de %d (+0x%03x)\n",
+                                     (int)g_ash_copy_off[g_ash_copy_i - 1], mv,
+                                     g_ash_copy_i + 1, g_ash_ncopies,
+                                     (int)g_ash_copy_off[g_ash_copy_i]);
+                                g_ash_push_fails = 0;
+                            } else {
+                                g_ash_push_fails++;
+                                LOGF("   Ashley: solo se movio %.1f en 1 s de empujones (aviso %d de 3), copia=%s\n",
+                                     mv, g_ash_push_fails,
+                                     g_ash_ncopies > 0 ? "probada y no obedece" : "no hay");
+                                if (g_ash_push_fails >= 3) {
+                                    g_ash_drop_now = 1;
+                                }
                             }
+                            log_flush();
                         } else {
+                            if (g_ash_ncopies > 0) {
+                                g_ash_copy_moves++;
+                            }
                             g_ash_push_fails = 0;
                         }
                     }
@@ -3212,6 +3378,13 @@ static void *re4_ashley_thread(void *arg) {
                     g_ash_have_want = 1;
                     re4_set_field(g_ash_obj, 0x24, re4_float_to_bits(g_ash_want_x));
                     re4_set_field(g_ash_obj, 0x44, re4_float_to_bits(g_ash_want_z));
+                    uintptr_t cxoff = 0;
+                    uintptr_t czoff = 0;
+                    if (re4_ash_copy_now(&cxoff, &czoff)) {
+                        re4_set_field(g_ash_obj, (int)cxoff, re4_float_to_bits(g_ash_want_x));
+                        re4_set_field(g_ash_obj, (int)czoff, re4_float_to_bits(g_ash_want_z));
+                        g_ash_copy_writes++;
+                    }
                     re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(re4_atan2f(dx, -dz)));
                     g_ash_writes++;
                 } else if (rx != 0) {
@@ -3227,6 +3400,7 @@ static void *re4_ashley_thread(void *arg) {
 
                 if ((i - last_log) >= (long)RE4_ASH_HZ * 5L) {
                     last_log = i;
+                    re4_ash_map_diff(g_ash_obj);
                     float gx = 0.0f;
                     float gz = 0.0f;
                     float gd = -1.0f;
