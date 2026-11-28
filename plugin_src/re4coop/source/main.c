@@ -5,13 +5,13 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - sonda de entrada";
+attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000111; // 1.17
+attr_public uint32_t g_pluginVersion = 0x00000112; // 1.18
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.17"
+#define RE4COOP_VER_STR "1.18"
 
 // Archivos de salida: los copias de la PS4 a la PC y me los pasas.
 #ifndef RE4COOP_LOG_PATH
@@ -869,6 +869,7 @@ extern int re4_usleep(unsigned int useconds) __asm__("sceKernelUsleep");
 typedef int (*Re4PadInit)(void);
 typedef int (*Re4PadOpen)(int user_id, int type, int index, const void *param);
 typedef int (*Re4PadReadState)(int handle, void *data);
+typedef int (*Re4PadReadMany)(int handle, void *data, int num);
 typedef int (*Re4PadClose)(int handle);
 typedef int (*Re4PadGetHandle)(int user_id, int type, int index);
 typedef int (*Re4UserInitial)(int *user_id);
@@ -876,6 +877,7 @@ typedef int (*Re4UserInitial)(int *user_id);
 static Re4PadInit      g_pad_init;
 static Re4PadOpen      g_pad_open;
 static Re4PadReadState g_pad_read;
+static Re4PadReadMany  g_pad_read_many;
 static Re4PadClose     g_pad_close;
 static Re4PadGetHandle g_pad_gethandle;
 
@@ -947,6 +949,12 @@ static int re4_pad_resolve(void) {
         g_pad_read = (Re4PadReadState)(uintptr_t)fn;
     } else {
         LOGF("   scePadReadState: 0x%08X\n", (unsigned int)r);
+    }
+
+    fn = NULL;
+    r = re4_dlsym(h, "scePadRead", &fn);
+    if (r == 0 && fn != NULL) {
+        g_pad_read_many = (Re4PadReadMany)(uintptr_t)fn;
     }
 
     fn = NULL;
@@ -1901,275 +1909,224 @@ static void re4_cam_drive(int cam_idx, int slot, int step_no) {
     log_flush();
 }
 
-// ---------------------------------------------------------------- entrada del juego (v1.17)
+// ---------------------------------------------------------------- entrada del juego (v1.18)
 //
-// Hasta aqui se movia a Leon escribiendo su posicion. Funciona, pero el juego no se
-// entera: el muñeco se desliza, no gira y la camara no lo acompaña. La via limpia es
-// meter el mando 2 DENTRO de los datos de entrada del juego: el juego cree que el
-// jugador pulsa y mueve a Leon con su animacion, su giro, sus choques y su camara,
-// sin tocar ni una linea suya.
+// Hasta ahora se movia a Leon escribiendo su posicion: anda, pero se desliza, no gira y
+// la camara no lo sigue, porque el juego no se entera de nada. Su entrada viene de libScePad
+// (scePadReadState): si esa funcion devuelve los datos del mando 2, es el propio juego el
+// que mueve a Leon, con su animacion, su giro y su camara.
 //
-// Para encontrarlos se busca en memoria la firma de los cuatro ejes tal cual los da
-// libScePad (izq x, izq y, der x, der y), mientras tu dejas los dos sticks en una
-// postura rara: el izquierdo a tope a la izquierda y el derecho a tope a la derecha.
-// Esa combinacion no sale por casualidad.
+// Para meterse en medio sin tocar codigo del juego: en los datos del juego esta guardado el
+// puntero a scePadReadState (la tabla de importaciones). Se cambia ese puntero por el de
+// nuestra funcion, que llama a la de verdad y despues cambia los cuatro ejes y los botones.
+// Es un puntero, no una instruccion: si algo fuera mal, se puede volver a dejar como estaba.
 
-#define INP_MAX      24
-#define INP_HEAP_LO  0x200000000ULL
-#define INP_HEAP_HI  0x208000000ULL
+extern int re4_mprotect(void *addr, size_t len, int prot) __asm__("sceKernelMprotect");
 
-static uintptr_t g_inp_addr[INP_MAX];
-static int g_inp_layout[INP_MAX];   // 0 = izquierdo primero, 1 = derecho primero
-static int g_inp_score[INP_MAX];
-static int g_inp_n;
+#define RE4_HOOK_LOG_MAX 8
 
-static void re4_inp_add(uintptr_t p, int layout) {
-    if (g_inp_n >= INP_MAX) {
+static int g_hook_handle = -1;      // handle del mando 2 (el que manda ahora)
+static unsigned long g_hook_calls;  // veces que el juego pidio el mando
+static unsigned long g_hook_used;   // veces que fueron los datos del mando 2
+static unsigned char g_hook_p2[RE4_PAD_BYTES];
+
+// ¿El mando 2 esta tocando algo? Si esta quieto se deja pasar el mando 1 tal cual, asi
+// el mando 1 no se queda sin respuesta cuando no se usa el segundo.
+static int re4_hook_active(const unsigned char *d) {
+    int lx = re4_pad_stick(d[RE4_PAD_LX]);
+    int ly = re4_pad_stick(d[RE4_PAD_LY]);
+    int rx = re4_pad_stick(d[RE4_PAD_RX]);
+    int ry = re4_pad_stick(d[RE4_PAD_RY]);
+    if (lx > RE4COOP_PAD_DEAD || lx < -RE4COOP_PAD_DEAD ||
+        ly > RE4COOP_PAD_DEAD || ly < -RE4COOP_PAD_DEAD ||
+        rx > RE4COOP_PAD_DEAD || rx < -RE4COOP_PAD_DEAD ||
+        ry > RE4COOP_PAD_DEAD || ry < -RE4COOP_PAD_DEAD) {
+        return 1;
+    }
+    uint32_t b = 0;
+    __builtin_memcpy(&b, d + RE4_PAD_BTN, 4);
+    return b != 0;
+}
+
+// Lo que hacen las dos funciones-gancho: leer el mando 2 y, si se esta usando, poner sus
+// ejes y sus botones encima de lo que acaba de leer el juego.
+static void re4_hook_merge(int handle, void *data) {
+    if (data == NULL) {
         return;
     }
-    for (int k = 0; k < g_inp_n; k++) {
-        if (g_inp_addr[k] == p) {
-            return;
-        }
+    g_hook_calls++;
+    if (g_hook_handle < 0 || handle == g_hook_handle) {
+        return;
     }
-    g_inp_addr[g_inp_n] = p;
-    g_inp_layout[g_inp_n] = layout;
-    g_inp_score[g_inp_n] = 0;
-    g_inp_n++;
+    if (g_pad_read == NULL || g_pad_read(g_hook_handle, g_hook_p2) != 0) {
+        return;
+    }
+    if (!re4_hook_active(g_hook_p2)) {
+        return;
+    }
+    unsigned char *d = (unsigned char *)data;
+    d[RE4_PAD_LX] = g_hook_p2[RE4_PAD_LX];
+    d[RE4_PAD_LY] = g_hook_p2[RE4_PAD_LY];
+    d[RE4_PAD_RX] = g_hook_p2[RE4_PAD_RX];
+    d[RE4_PAD_RY] = g_hook_p2[RE4_PAD_RY];
+    uint32_t b1 = 0;
+    uint32_t b2 = 0;
+    __builtin_memcpy(&b1, d + RE4_PAD_BTN, 4);
+    __builtin_memcpy(&b2, g_hook_p2 + RE4_PAD_BTN, 4);
+    b1 |= b2;
+    __builtin_memcpy(d + RE4_PAD_BTN, &b1, 4);
+    g_hook_used++;
 }
 
-// Mira un trozo ya comprobado y apunta las cuatro parejas de bytes que encajan.
-static void re4_inp_scan_block(uint64_t a, size_t n) {
-    const unsigned char *b = (const unsigned char *)(uintptr_t)a;
-    for (size_t i = 0; i + 4 <= n; i++) {
-        int v0 = b[i];
-        int v1 = b[i + 1];
-        int v2 = b[i + 2];
-        int v3 = b[i + 3];
-        if (v0 <= 32 && v3 >= 223 && v1 >= 104 && v1 <= 152 && v2 >= 104 && v2 <= 152) {
-            re4_inp_add((uintptr_t)(a + (uint64_t)i), 0);
-        } else if (v0 >= 223 && v2 <= 32 && v1 >= 104 && v1 <= 152 && v3 >= 104 && v3 <= 152) {
-            re4_inp_add((uintptr_t)(a + (uint64_t)i), 1);
-        }
-        if (g_inp_n >= INP_MAX) {
-            return;
-        }
+// Misma firma que scePadReadState: (handle, datos) -> 0 si va bien.
+static int re4_pad_hook(int handle, void *data) {
+    if (g_pad_read == NULL) {
+        return -1;
     }
+    int r = g_pad_read(handle, data);
+    if (r == 0) {
+        re4_hook_merge(handle, data);
+    }
+    return r;
 }
 
-// Barre un rango de memoria de 64 KB en 64 KB. re4_readable copia el trozo a un archivo:
-// si esa memoria no esta mapeada el sistema responde con un error y no pasa nada, asi
-// que se puede barrer todo sin riesgo de tumbar el juego. Si un bloque de 64 KB falla,
-// se prueba en trozos de 4 KB, porque un solo hueco no tiene que tapar el resto.
-static void re4_inp_scan(uint64_t lo, uint64_t hi, const char *label) {
-    unsigned long kb = 0;
-    int before = g_inp_n;
-    for (uint64_t a = lo; a < hi && g_inp_n < INP_MAX; a += 0x10000ULL) {
-        size_t n = (size_t)((hi - a < 0x10000ULL) ? (hi - a) : 0x10000ULL);
-        if (re4_readable(a, n)) {
-            kb += (unsigned long)(n / 1024);
-            re4_inp_scan_block(a, n);
-            continue;
-        }
-        for (uint64_t c = 0; c < n && g_inp_n < INP_MAX; c += 0x1000ULL) {
-            size_t m = (size_t)((n - c < 0x1000ULL) ? (n - c) : 0x1000ULL);
-            if (re4_readable(a + c, m)) {
-                kb += (unsigned long)(m / 1024);
-                re4_inp_scan_block(a + c, m);
-            }
-        }
+// Misma firma que scePadRead: (handle, datos, cuantos).
+static int re4_pad_hook_many(int handle, void *data, int num) {
+    if (g_pad_read_many == NULL) {
+        return -1;
     }
-    LOGF("   %s: %lu KB barridos, %d candidato(s)\n", label, kb, g_inp_n - before);
-    log_flush();
+    int r = g_pad_read_many(handle, data, num);
+    if (r == 0 && num > 0) {
+        re4_hook_merge(handle, data);
+    }
+    return r;
 }
 
-// ¿Este candidato esta enseñando ahora mismo los valores reales del mando 1?
-static int re4_inp_matches(int k, const unsigned char *d) {
-    const unsigned char *p = (const unsigned char *)g_inp_addr[k];
-    int lx;
-    int ly;
-    int rx;
-    int ry;
-    if (g_inp_layout[k] == 0) {
-        lx = p[0];
-        ly = p[1];
-        rx = p[2];
-        ry = p[3];
-    } else {
-        rx = p[0];
-        ry = p[1];
-        lx = p[2];
-        ly = p[3];
-    }
-    int dl = (int)lx - (int)d[RE4_PAD_LX];
-    int el = (int)ly - (int)d[RE4_PAD_LY];
-    int dr = (int)rx - (int)d[RE4_PAD_RX];
-    int er = (int)ry - (int)d[RE4_PAD_RY];
-    if (dl < 0) {
-        dl = -dl;
-    }
-    if (el < 0) {
-        el = -el;
-    }
-    if (dr < 0) {
-        dr = -dr;
-    }
-    if (er < 0) {
-        er = -er;
-    }
-    return (dl <= 8 && el <= 8 && dr <= 8 && er <= 8);
-}
-
-// Busca los datos del mando y se queda solo con los que de verdad siguen al mando 1.
-static int re4_inp_probe(int step_no, int pad1) {
-    notify_step(step_no, "QUIETO 7 s: stick IZQ del mando 1 a TOPE a la IZQUIERDA y el DER a TOPE a la DERECHA");
-    re4_sleep(6);
-
-    LOGF("\n== ENTRADA: buscando los datos del mando en memoria (pose rara) ==\n");
-    log_flush();
-    g_inp_n = 0;
+// Busca un puntero en los datos del juego y lo cambia por el nuestro. Si el puntero cae en
+// una zona de solo lectura se abre esa pagina un momento, se cambia y se deja como estaba.
+static int re4_hook_patch(uintptr_t want, uintptr_t mine, const char *label) {
+    int found = 0;
+    int done = 0;
     for (int s = 0; s < g_nseg; s++) {
-        if (!(g_seg[s].prot & 2)) {
+        Seg *sg = &g_seg[s];
+        if (sg->p == NULL || sg->n < 8) {
             continue;
         }
-        re4_inp_scan((uint64_t)(uintptr_t)g_seg[s].p,
-                     (uint64_t)(uintptr_t)g_seg[s].p + (uint64_t)g_seg[s].n,
-                     "datos del juego");
-    }
-    re4_inp_scan(INP_HEAP_LO, INP_HEAP_HI, "monton del juego");
-
-    // Los de verdad son los que siguen al mando segundo a segundo. Los demas son basura
-    // que coincidia con la postura por casualidad.
-    int good = 0;
-    if (g_inp_n > 0) {
-        for (int t = 0; t < 20; t++) {
-            if (re4_pad_read_one(pad1) == 0) {
-                for (int k = 0; k < g_inp_n; k++) {
-                    if (re4_inp_matches(k, g_pad_buf[pad1])) {
-                        g_inp_score[k]++;
+        uint64_t lo = (uint64_t)(uintptr_t)sg->p;
+        uint64_t hi = lo + (uint64_t)sg->n;
+        for (uint64_t a = lo; a + 8 <= hi; a += 8) {
+            if (*(volatile uint64_t *)(uintptr_t)a != (uint64_t)want) {
+                continue;
+            }
+            found++;
+            if ((sg->prot & 2) == 0) {
+                uintptr_t page = (uintptr_t)(a & ~(uintptr_t)0x3fff);
+                if (re4_mprotect((void *)page, 0x4000, 7) != 0) {
+                    if (found <= RE4_HOOK_LOG_MAX) {
+                        LOGF("   %s: 0x%llx es de solo lectura y no pude abrirla\n",
+                             label, (unsigned long long)a);
                     }
+                    continue;
                 }
+                *(volatile uint64_t *)(uintptr_t)a = (uint64_t)mine;
+                re4_mprotect((void *)page, 0x4000, sg->prot);
+            } else {
+                *(volatile uint64_t *)(uintptr_t)a = (uint64_t)mine;
             }
-            re4_usleep(100000);
-        }
-        int w = 0;
-        for (int k = 0; k < g_inp_n; k++) {
-            if (g_inp_score[k] >= 12) {
-                g_inp_addr[w] = g_inp_addr[k];
-                g_inp_layout[w] = g_inp_layout[k];
-                g_inp_score[w] = g_inp_score[k];
-                w++;
+            done++;
+            if (done <= RE4_HOOK_LOG_MAX) {
+                LOGF("   %s: cambiado en 0x%llx (proteccion %d)\n",
+                     label, (unsigned long long)a, sg->prot);
             }
         }
-        good = w;
     }
-    g_inp_n = good;
-    LOGF("   comprobados: %d siguen al mando de verdad\n", good);
-    for (int k = 0; k < g_inp_n; k++) {
-        LOGF("   #%d 0x%llx orden=%s aciertos=%d/20\n", k,
-             (unsigned long long)g_inp_addr[k],
-             g_inp_layout[k] ? "der,izq" : "izq,der", g_inp_score[k]);
-    }
-    if (g_inp_n == 0) {
-        LOGF("   ninguno: el juego no guarda los ejes tal cual los da libScePad.\n");
-    }
-    log_flush();
-    return g_inp_n;
+    LOGF("   %s: aparece %d vez(ces), cambiado %d\n", label, found, done);
+    return done;
 }
 
-// Mete el stick del mando 2 en los datos del juego. Cuando el mando 2 esta centrado se
-// devuelve el valor real del mando 1, asi el mando 1 nunca se queda sin respuesta.
-static void re4_inp_test(int pad1, int pad2, int right, int step_no) {
-    if (g_inp_n <= 0) {
-        LOGF("   sin candidatos: no hay donde meter el mando 2\n");
+// Engancha el mando 2 a la entrada del juego. Devuelve cuantos punteros se cambiaron.
+static int re4_inp_redirect(int slot, int step_no) {
+    if (slot < 0 || slot >= g_pad_n || g_pad_read == NULL) {
+        LOGF("\n== ENTRADA: no hay mando 2 o no hay libScePad ==\n");
         log_flush();
-        return;
+        return -1;
     }
-    char msg[200];
-    snprintf(msg, sizeof(msg), "AHORA mueve el stick %s del mando 2: %d s",
-             right ? "DERECHO" : "IZQUIERDO", RE4COOP_PAD_SECS);
+    notify_step(step_no, "conectando el mando 2 con la entrada del juego...");
+    g_hook_handle = g_pad_handle[slot];
+    g_hook_calls = 0;
+    g_hook_used = 0;
+    LOGF("\n== ENTRADA: el mando 2 (handle %d) pasa a ser el mando del juego ==\n", g_hook_handle);
+    LOGF("   scePadReadState 0x%llx -> nuestra 0x%llx\n",
+         (unsigned long long)(uintptr_t)g_pad_read, (unsigned long long)(uintptr_t)&re4_pad_hook);
+    int n = re4_hook_patch((uintptr_t)g_pad_read, (uintptr_t)&re4_pad_hook, "scePadReadState");
+    if (g_pad_read_many != NULL) {
+        LOGF("   scePadRead 0x%llx -> nuestra 0x%llx\n",
+             (unsigned long long)(uintptr_t)g_pad_read_many, (unsigned long long)(uintptr_t)&re4_pad_hook_many);
+        n += re4_hook_patch((uintptr_t)g_pad_read_many, (uintptr_t)&re4_pad_hook_many, "scePadRead");
+    } else {
+        LOGF("   scePadRead: esta consola no la tiene (no hace falta)\n");
+    }
+    if (n <= 0) {
+        LOGF("   NO lo enganche: el juego no guarda ese puntero a la vista.\n");
+        LOGF("   Con esto no se rompe nada: el mando 1 sigue igual que siempre.\n");
+    } else {
+        LOGF("   enganchado. El juego ya recibe el mando 2 como si fuera el 1.\n");
+    }
+    log_flush();
+    return n;
+}
+
+// 20 s jugando con el mando 2, apuntando en el log lo que pasa. Un vistazo a estas lineas
+// dice si el juego esta leyendo el mando 2 y si Leon se mueve.
+static void re4_inp_monitor(int slot, uintptr_t leon_obj, int step_no, int seconds) {
+    char msg[240];
+    snprintf(msg, sizeof(msg), "AHORA todo con el MANDO 2: anda y gira la camara (%d s)", seconds);
     notify_step(step_no, msg);
     re4_sleep(3);
 
-    LOGF("\n== ENTRADA: %d s metiendo el stick %s del mando 2 en el juego ==\n",
-         RE4COOP_PAD_SECS, right ? "DERECHO" : "IZQUIERDO");
-    LOGF("   si Leon anda o la camara gira, ya controlamos el juego por su entrada\n");
+    float x0 = 0.0f;
+    float z0 = 0.0f;
+    if (leon_obj != 0) {
+        x0 = re4_bits_to_float(re4_field_bits(leon_obj, 0x24));
+        z0 = re4_bits_to_float(re4_field_bits(leon_obj, 0x44));
+    }
+    unsigned long c0 = g_hook_calls;
+    unsigned long u0 = g_hook_used;
+
+    LOGF("\n== MANDO 2 EN LA ENTRADA DEL JUEGO (%d s) ==\n", seconds);
+    LOGF("   Leon antes: x=%.1f z=%.1f\n", x0, z0);
     log_flush();
 
-    int src2 = right ? RE4_PAD_RX : RE4_PAD_LX;
-    int steps = RE4COOP_PAD_HZ * RE4COOP_PAD_SECS;
     int fast = (re4_usleep(1000) == 0) ? 1 : 0;
-    if (!fast) {
-        LOGF("   aviso: la espera corta no funciona; ire en golpes de 1 s\n");
+    for (int t = 0; t < seconds; t++) {
+        int ok = (re4_pad_read_one(slot) == 0);
+        int lx = ok ? re4_pad_stick(g_pad_buf[slot][RE4_PAD_LX]) : 0;
+        int ly = ok ? re4_pad_stick(g_pad_buf[slot][RE4_PAD_LY]) : 0;
+        int rx = ok ? re4_pad_stick(g_pad_buf[slot][RE4_PAD_RX]) : 0;
+        int ry = ok ? re4_pad_stick(g_pad_buf[slot][RE4_PAD_RY]) : 0;
+        float x = x0;
+        float z = z0;
+        if (leon_obj != 0) {
+            x = re4_bits_to_float(re4_field_bits(leon_obj, 0x24));
+            z = re4_bits_to_float(re4_field_bits(leon_obj, 0x44));
+        }
+        LOGF("   t=%ds mando2 izq=%d,%d der=%d,%d | el juego leyo el mando %lu vez(ces), %lu con el 2 | Leon x=%.1f z=%.1f\n",
+             t + 1, lx, ly, rx, ry, g_hook_calls, g_hook_used, x, z);
         log_flush();
-    }
-    int fails = 0;
-    int last_use = 0;
-    for (int i = 0; i < steps; i++) {
-        int ok1 = (re4_pad_read_one(pad1) == 0);
-        int ok2 = (re4_pad_read_one(pad2) == 0);
-        if (!ok1 || !ok2) {
-            fails++;
-        }
-        const unsigned char *d1 = g_pad_buf[pad1];
-        const unsigned char *d2 = g_pad_buf[pad2];
-        int s2x = re4_pad_stick((int)d2[src2]);
-        int s2y = re4_pad_stick((int)d2[src2 + 1]);
-        int use2 = 0;
-        if (ok2) {
-            if (s2x > RE4COOP_PAD_DEAD || s2x < -RE4COOP_PAD_DEAD ||
-                s2y > RE4COOP_PAD_DEAD || s2y < -RE4COOP_PAD_DEAD) {
-                use2 = 1;
-            }
-        }
-        last_use = use2;
-        for (int k = 0; k < g_inp_n; k++) {
-            int off = (g_inp_layout[k] == 0) ? (right ? 2 : 0) : (right ? 0 : 2);
-            volatile unsigned char *p = (volatile unsigned char *)g_inp_addr[k];
-            for (int j = 0; j < 2; j++) {
-                unsigned char v = 128;
-                if (use2) {
-                    v = d2[src2 + j];
-                } else if (ok1) {
-                    v = d1[src2 + j];
-                }
-                p[off + j] = v;
-            }
-        }
-        if ((i + 1) % RE4COOP_PAD_HZ == 0) {
-            int kept = 0;
-            for (int k = 0; k < g_inp_n; k++) {
-                const unsigned char *p = (const unsigned char *)g_inp_addr[k];
-                int off = (g_inp_layout[k] == 0) ? (right ? 2 : 0) : (right ? 0 : 2);
-                if (use2 && p[off] == d2[src2] && p[off + 1] == d2[src2 + 1]) {
-                    kept++;
-                } else if (!use2 && p[off] == d1[src2] && p[off + 1] == d1[src2 + 1]) {
-                    kept++;
-                }
-            }
-            LOGF("   t=%ds stick2 x=%d y=%d metido=%d queda=%d/%d sin_lectura=%d\n",
-                 (i + 1) / RE4COOP_PAD_HZ, s2x, s2y, use2, kept, g_inp_n, fails);
-            log_flush();
-            fails = 0;
-        }
         if (fast) {
-            re4_usleep(1000000u / (unsigned int)RE4COOP_PAD_HZ);
-        } else if (((i + 1) % RE4COOP_PAD_HZ) == 0) {
+            re4_usleep(1000000);
+        } else {
             re4_sleep(1);
         }
     }
 
-    // Se devuelve el mando 1 a su sitio, por si acaso.
-    if (re4_pad_read_one(pad1) == 0) {
-        for (int k = 0; k < g_inp_n; k++) {
-            int off = (g_inp_layout[k] == 0) ? (right ? 2 : 0) : (right ? 0 : 2);
-            volatile unsigned char *p = (volatile unsigned char *)g_inp_addr[k];
-            for (int j = 0; j < 2; j++) {
-                p[off + j] = g_pad_buf[pad1][src2 + j];
-            }
-        }
+    if (leon_obj != 0) {
+        float x1 = re4_bits_to_float(re4_field_bits(leon_obj, 0x24));
+        float z1 = re4_bits_to_float(re4_field_bits(leon_obj, 0x44));
+        LOGF("   Leon despues: x=%.1f z=%.1f (movimiento %.1f, %.1f)\n", x1, z1, x1 - x0, z1 - z0);
     }
-    LOGF("   fin (ultimo metido=%d)\n", last_use);
+    LOGF("== RESULTADO: %lu lecturas del mando, %lu con el mando 2 (en esta prueba %lu de %lu) ==\n",
+         g_hook_calls, g_hook_used, g_hook_used - u0, g_hook_calls - c0);
     log_flush();
 }
 
@@ -2179,7 +2136,7 @@ static void *re4_scan_thread(void *arg) {
 
     g_probe_fd = re4_open(RE4COOP_PROBE_PATH, RE4_O_WRONLY | RE4_O_CREAT | RE4_O_TRUNC, 0777);
     log_open(RE4COOP_SCAN_PATH);
-    LOGF("==== re4coop v" RE4COOP_VER_STR " sonda de entrada + camara ====\nbuild: %s\nprobe_fd=%d scan_fd=%d\n",
+    LOGF("==== re4coop v" RE4COOP_VER_STR " mando 2 por la entrada del juego ====\nbuild: %s\nprobe_fd=%d scan_fd=%d\n",
          BUILD_ID, g_probe_fd, g_fd);
     log_flush();
 
@@ -2309,19 +2266,25 @@ static void *re4_scan_thread(void *arg) {
             re4_pad_drive(leon_obj, best.off, second.valid ? second.off : -1, parts, slot, 13);
             int cam_idx = (g_cam_n >= 7) ? 6 : (g_cam_n - 1);
             re4_cam_drive(cam_idx, slot, 14);
-            // v1.17: la via limpia. En vez de mover a Leon a mano, se le mete el mando 2
-            // al juego y que lo mueva el, con su animacion y su camara.
-            if (slot > 0 && re4_inp_probe(15, 0) > 0) {
-                re4_inp_test(0, slot, 1, 16);
-                re4_inp_test(0, slot, 0, 17);
+            // v1.18: la via limpia. El juego recibe el mando 2 como si fuera el 1, asi que
+            // es el quien mueve a Leon con su animacion y quien mueve la camara.
+            if (slot >= 0 && re4_inp_redirect(slot, 15) > 0) {
+                re4_inp_monitor(slot, leon_obj, 16, 20);
+            } else {
+                notify_step(16, "no pude enganchar el mando 2: queda anotado en el log");
+                re4_sleep(3);
             }
+            // v1.18: el mando 2 se queda abierto a proposito. Si se cerrara al terminar,
+            // el juego dejaria de recibirlo. Los demas (si hubiera) se cierran igual.
             if (g_pad_close != NULL) {
                 for (int k = 0; k < g_pad_n; k++) {
-                    if (g_pad_owned[k]) {
+                    if (g_pad_owned[k] && k != slot) {
                         g_pad_close(g_pad_handle[k]);
                     }
                 }
             }
+            LOGF("   el mando 2 queda abierto: puedes seguir jugando con el\n");
+            log_flush();
         } else {
             notify_step(12, "no vi el mando 2: queda anotado en el log");
             re4_sleep(2);
