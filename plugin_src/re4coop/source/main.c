@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000011c; // 1.28
+attr_public uint32_t g_pluginVersion = 0x0000011d; // 1.29
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.28"
+#define RE4COOP_VER_STR "1.29"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2626,10 +2626,14 @@ static void re4_cam_calib_tick(void) {
             g_cam_ok = 1;
             LOGF("   camara: desfase aprendido %.0f grados (Leon ando %.0f con el stick %.0f,%.0f)\n",
                  yaw * 57.2958f, mv, g_cam_sx0 * 127.0f, g_cam_sy0 * 127.0f);
+            LOGF("   camara FIJADA: ya no se actualiza mas (para que no baile si una medida sale ruidosa)\n");
             log_flush();
-        } else {
-            g_cam_yaw = re4_wrapf(g_cam_yaw + re4_wrapf(yaw - g_cam_yaw) * 0.3f);
         }
+        // v1.29: una vez aprendido, el desfase queda FIJO. Antes se refrescaba cada 0,5 s con
+        // un filtro de 0,3, y si una medida salia ruidosa (zigzag de Leon, teletransporte de
+        // Ashley) el desfase saltaba y los ejes se cruzaban. Ahora se queda quieto.
+        // Si giras la camara del juego con el stick derecho, Ashley se desvia un poco; para
+        // recalibrar basta con salir y entrar al nivel (la camara se vuelve a medir sola).
     }
     g_cam_win = 1;
     g_cam_lx0 = lxp;
@@ -3447,23 +3451,14 @@ static void *re4_ashley_thread(void *arg) {
                         g_ash_push_x0 = cx;
                         g_ash_push_z0 = cz;
                         if (mv < RE4_ASH_PUSH_MIN) {
-                            // v1.27: si hay mas de una copia de la posicion, se prueba la
-                            // siguiente antes de darla por perdida.
-                            if (g_ash_ncopies > 0 && g_ash_copy_i + 1 < g_ash_ncopies) {
-                                g_ash_copy_i++;
-                                LOGF("   Ashley: con la copia +0x%03x se movio %.1f; pruebo la copia %d de %d (+0x%03x)\n",
-                                     (int)g_ash_copy_off[g_ash_copy_i - 1], mv,
-                                     g_ash_copy_i + 1, g_ash_ncopies,
-                                     (int)g_ash_copy_off[g_ash_copy_i]);
-                                g_ash_push_fails = 0;
-                            } else {
-                                g_ash_push_fails++;
-                                LOGF("   Ashley: solo se movio %.1f en 1 s de empujones (aviso %d de 3), copia=%s\n",
-                                     mv, g_ash_push_fails,
-                                     g_ash_ncopies > 0 ? "probada y no obedece" : "no hay");
-                                if (g_ash_push_fails >= 3) {
-                                    g_ash_drop_now = 1;
-                                }
+                            // v1.29: ahora se escribe en TODAS las copias a la vez (no se
+                            // prueba una por una). Si aun asi no se mueve, es que este objeto
+                            // no se puede llevar: se suelta.
+                            g_ash_push_fails++;
+                            LOGF("   Ashley: solo se movio %.1f en 1 s de empujones (aviso %d de 3)\n",
+                                 mv, g_ash_push_fails);
+                            if (g_ash_push_fails >= 3) {
+                                g_ash_drop_now = 1;
                             }
                             log_flush();
                         } else {
@@ -3510,13 +3505,15 @@ static void *re4_ashley_thread(void *arg) {
                     g_ash_want_x = g_ash_tgt_x;
                     g_ash_want_z = g_ash_tgt_z;
                     g_ash_have_want = 1;
-                    re4_set_field(g_ash_obj, 0x24, re4_float_to_bits(g_ash_want_x));
-                    re4_set_field(g_ash_obj, 0x44, re4_float_to_bits(g_ash_want_z));
-                    uintptr_t cxoff = 0;
-                    uintptr_t czoff = 0;
-                    if (re4_ash_copy_now(&cxoff, &czoff)) {
-                        re4_set_field(g_ash_obj, (int)cxoff, re4_float_to_bits(g_ash_want_x));
-                        re4_set_field(g_ash_obj, (int)czoff, re4_float_to_bits(g_ash_want_z));
+                    uint32_t bx = re4_float_to_bits(g_ash_want_x);
+                    uint32_t bz = re4_float_to_bits(g_ash_want_z);
+                    re4_set_field(g_ash_obj, 0x24, bx);
+                    re4_set_field(g_ash_obj, 0x44, bz);
+                    // v1.29: se escribe en TODAS las copias a la vez. Antes se probaba una por
+                    // una y el juego podia leer de otra, por eso "no obedecia".
+                    for (int ci = 0; ci < g_ash_ncopies; ci++) {
+                        re4_set_field(g_ash_obj, (int)g_ash_copy_off[ci], bx);
+                        re4_set_field(g_ash_obj, (int)(g_ash_copy_off[ci] + (uintptr_t)g_ash_copy_str[ci]), bz);
                         g_ash_copy_writes++;
                     }
                     re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(ang));
