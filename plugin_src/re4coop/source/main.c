@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000011b; // 1.27
+attr_public uint32_t g_pluginVersion = 0x0000011c; // 1.28
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.27"
+#define RE4COOP_VER_STR "1.28"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -1985,6 +1985,9 @@ static int g_hook_handle = -1;      // handle del mando 2 (el que manda ahora)
 static unsigned long g_hook_calls;  // veces que el juego pidio el mando
 static unsigned long g_hook_used;   // veces que fueron los datos del mando 2
 static unsigned char g_hook_p2[RE4_PAD_BYTES];
+// v1.28: lo que empuja el mando 1, para aprender el giro de la camara (ver re4_cam_calib_tick).
+static int g_p1_lx;
+static int g_p1_ly;
 static int g_hook_btn_logs;         // unas pocas lineas con los botones del mando 2
 static int g_hook_seen;             // unas pocas lineas diciendo con que handle lee el juego
 
@@ -2019,6 +2022,13 @@ static void re4_hook_merge(int handle, void *data) {
         return;
     }
     g_hook_calls++;
+    // v1.28: se apunta lo que empuja el mando 1 (solo se apunta, no se cambia nada). Con eso
+    // se aprende hacia donde queda "adelante" en la camara: ver re4_cam_calib_tick.
+    if (g_ash_on && (g_hook_handle < 0 || handle != g_hook_handle)) {
+        const unsigned char *d1 = (const unsigned char *)data;
+        g_p1_lx = re4_pad_stick(d1[RE4_PAD_LX]);
+        g_p1_ly = re4_pad_stick(d1[RE4_PAD_LY]);
+    }
     // v1.21: si el mando 2 esta llevando a Ashley, a Leon no le llega nada suyo.
     if (g_ash_on) {
         return;
@@ -2281,6 +2291,23 @@ static float g_ash_push_z0;
 static int g_ash_push_fails;       // tramos de 1 s en los que no se movio nada
 static int g_ash_drop_now;         // hay que soltarla al principio de la vuelta
 
+// ---- v1.28: movimiento referido a la CAMARA y destino que se mantiene ----
+// El stick ya no se lee como "arriba = +Z del mundo" (por eso al darle a la izquierda se
+// iba hacia delante). Se lee como "arriba = hacia donde mira la camara de Leon". El giro de
+// la camara no se adivina: se aprende mirando como anda Leon con SU mando (misma direccion
+// de stick, misma direccion en el mundo) y se corrige solo cada medio segundo.
+#define RE4_CAM_WIN 60                  // 0,5 s de ventana para medir a Leon
+static int g_cam_ok;                    // ya se sabe el desfase de la camara
+static float g_cam_yaw;                 // radianes de giro de la camara sobre los ejes del mundo
+static int g_cam_win;
+static float g_cam_lx0;
+static float g_cam_lz0;
+static float g_cam_sx0;
+static float g_cam_sy0;
+static int g_ash_tgt_ok;                // hay una posicion de destino viva
+static float g_ash_tgt_x;
+static float g_ash_tgt_z;
+
 // ---- v1.25: todas las clases "Ashley" y un censo de los personajes de la escena ----
 #define RE4_ASH_VT_MAX 8
 static uintptr_t g_ash_vts[RE4_ASH_VT_MAX];   // cPlAshley, cSubAshley, ...
@@ -2494,6 +2521,29 @@ static float re4_atan2f(float y, float x) {
     return a;
 }
 
+// Deja un angulo entre -pi y pi.
+static float re4_wrapf(float a) {
+    while (a > 3.14159265f) {
+        a -= 6.28318531f;
+    }
+    while (a < -3.14159265f) {
+        a += 6.28318531f;
+    }
+    return a;
+}
+
+// seno y coseno sin libreria matematica (no esta enlazada). Polinomio de sobra para apuntar
+// un paso de caminar: el error es menor de una milesima.
+static float re4_sinf(float a) {
+    a = re4_wrapf(a);
+    float a2 = a * a;
+    return a * (1.0f + a2 * (-0.16666667f + a2 * (0.00833333f + a2 * -0.00019841f)));
+}
+
+static float re4_cosf(float a) {
+    return re4_sinf(a + 1.57079633f);
+}
+
 // Direccion de la vtable de una clase por su nombre (la tabla de clases se armó al cargar
 // el plugin: es la misma que sale en re4coop_log.txt).
 static uintptr_t re4_vtable_of_class(const char *want) {
@@ -2536,6 +2586,56 @@ static int re4_leon_pos(float *px, float *pz) {
     *px = x;
     *pz = z;
     return 1;
+}
+
+// v1.28: cuanto esta girada la camara respecto a los ejes del mundo. No se sabe de antemano
+// y no hace falta: en una ventana de medio segundo se compara hacia donde empujo el mando 1
+// con hacia donde se fue Leon de verdad. La diferencia es el giro de la camara, y se va
+// refrescando sola (si Leon gira la camara, el desfase se actualiza).
+static void re4_cam_calib_tick(void) {
+    float lxp = 0.0f;
+    float lzp = 0.0f;
+    if (!re4_leon_pos(&lxp, &lzp)) {
+        g_cam_win = 0;
+        return;
+    }
+    float sx = (float)g_p1_lx / 127.0f;
+    float sy = (float)g_p1_ly / 127.0f;
+    if (g_cam_win == 0) {
+        g_cam_win = 1;
+        g_cam_lx0 = lxp;
+        g_cam_lz0 = lzp;
+        g_cam_sx0 = sx;
+        g_cam_sy0 = sy;
+        return;
+    }
+    g_cam_win++;
+    if (g_cam_win < RE4_CAM_WIN) {
+        return;
+    }
+    float s1 = re4_distf(sx, sy);
+    float s0 = re4_distf(g_cam_sx0, g_cam_sy0);
+    float ddx = lxp - g_cam_lx0;
+    float ddz = lzp - g_cam_lz0;
+    float mv = re4_distf(ddx, ddz);
+    int same = (g_cam_sx0 * sx + g_cam_sy0 * sy) > (0.85f * s0 * s1);
+    if (s0 > 0.35f && s1 > 0.35f && same && mv > 40.0f && mv < 1200.0f) {
+        float yaw = re4_wrapf(re4_atan2f(ddx, -ddz) - re4_atan2f(g_cam_sx0, g_cam_sy0));
+        if (!g_cam_ok) {
+            g_cam_yaw = yaw;
+            g_cam_ok = 1;
+            LOGF("   camara: desfase aprendido %.0f grados (Leon ando %.0f con el stick %.0f,%.0f)\n",
+                 yaw * 57.2958f, mv, g_cam_sx0 * 127.0f, g_cam_sy0 * 127.0f);
+            log_flush();
+        } else {
+            g_cam_yaw = re4_wrapf(g_cam_yaw + re4_wrapf(yaw - g_cam_yaw) * 0.3f);
+        }
+    }
+    g_cam_win = 1;
+    g_cam_lx0 = lxp;
+    g_cam_lz0 = lzp;
+    g_cam_sx0 = sx;
+    g_cam_sy0 = sy;
 }
 
 // Busca el objeto VIVO de Ashley: la memoria de trabajo del juego (heap) que tenga delante la
@@ -3239,6 +3339,7 @@ static void *re4_ashley_thread(void *arg) {
             g_ash_obj = 0;
             g_ash_on = 0;
             g_ash_have_want = 0;
+            g_ash_tgt_ok = 0;
             g_ash_pushing = 0;
             g_ash_push_ticks = 0;
             g_ash_push_fails = 0;
@@ -3267,6 +3368,12 @@ static void *re4_ashley_thread(void *arg) {
                     LOGF("\n== ASHLEY ENCONTRADA: obj=0x%llx x=%.1f z=%.1f ==\n",
                          (unsigned long long)o, x, z);
                     LOGF("   desde ahora el mando 2 NO toca a Leon: Leon es solo del mando 1\n");
+                    if (g_cam_ok) {
+                        LOGF("   camara ya medida: %.0f grados (el stick va referido a ella)\n",
+                             g_cam_yaw * 57.2958f);
+                    } else {
+                        LOGF("   camara sin medir todavia: anda un momento con el mando 1\n");
+                    }
                     log_flush();
                     re4_ash_map_log(o);
                     re4_ash_map_scan(o, x, z);
@@ -3280,6 +3387,10 @@ static void *re4_ashley_thread(void *arg) {
                     ash_tries++;
                 }
             }
+        }
+
+        if (g_ash_on && g_hook_handle >= 0) {
+            re4_cam_calib_tick();
         }
 
         if (g_ash_on && g_pad_read != NULL && g_hook_handle >= 0) {
@@ -3370,11 +3481,34 @@ static void *re4_ashley_thread(void *arg) {
                     // este frame ya no se escribe nada: se suelta al principio de la vuelta
                     g_ash_have_want = 0;
                 } else if (lx != 0 || ly != 0) {
-                    float step = RE4_ASH_SPEED / (float)RE4_ASH_HZ;
+                    // v1.28: el stick se lee respecto a la camara de Leon. Antes "arriba" era
+                    // el +Z del mundo, y por eso al darle a la izquierda se iba hacia delante
+                    // (la camara estaba girada 90 grados y nadie lo tenia en cuenta).
                     float dx = (float)lx / 127.0f;
                     float dz = (float)ly / 127.0f;
-                    g_ash_want_x = cx + dx * step;
-                    g_ash_want_z = cz - dz * step;
+                    float mag = re4_distf(dx, dz);
+                    if (mag > 1.0f) {
+                        mag = 1.0f;
+                    }
+                    float ang = re4_atan2f(dx, dz);
+                    if (g_cam_ok) {
+                        ang = re4_wrapf(ang + g_cam_yaw);
+                    }
+                    float step = (RE4_ASH_SPEED / (float)RE4_ASH_HZ) * mag;
+                    // El destino se guarda y se mantiene frame a frame. Antes cada empujon
+                    // partia de donde estuviera en ese momento, asi que cuando el juego la
+                    // devolvia hacia Leon se perdia todo lo andado (por eso no te podias
+                    // alejar). Ahora, si el juego la mueve, el siguiente empujon la devuelve.
+                    if (!g_ash_tgt_ok ||
+                        re4_distf(g_ash_tgt_x - cx, g_ash_tgt_z - cz) > 2500.0f) {
+                        g_ash_tgt_x = cx;
+                        g_ash_tgt_z = cz;
+                        g_ash_tgt_ok = 1;
+                    }
+                    g_ash_tgt_x += re4_sinf(ang) * step;
+                    g_ash_tgt_z -= re4_cosf(ang) * step;
+                    g_ash_want_x = g_ash_tgt_x;
+                    g_ash_want_z = g_ash_tgt_z;
                     g_ash_have_want = 1;
                     re4_set_field(g_ash_obj, 0x24, re4_float_to_bits(g_ash_want_x));
                     re4_set_field(g_ash_obj, 0x44, re4_float_to_bits(g_ash_want_z));
@@ -3385,7 +3519,7 @@ static void *re4_ashley_thread(void *arg) {
                         re4_set_field(g_ash_obj, (int)czoff, re4_float_to_bits(g_ash_want_z));
                         g_ash_copy_writes++;
                     }
-                    re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(re4_atan2f(dx, -dz)));
+                    re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(ang));
                     g_ash_writes++;
                 } else if (rx != 0) {
                     // Stick derecho quieto arriba/abajo: girarla en el sitio.
@@ -3393,9 +3527,11 @@ static void *re4_ashley_thread(void *arg) {
                     a += (float)rx * 0.0035f;
                     re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(a));
                     g_ash_have_want = 0;
+                    g_ash_tgt_ok = 0;
                     g_ash_writes++;
                 } else {
                     g_ash_have_want = 0;
+                    g_ash_tgt_ok = 0;
                 }
 
                 if ((i - last_log) >= (long)RE4_ASH_HZ * 5L) {
@@ -3408,8 +3544,9 @@ static void *re4_ashley_thread(void *arg) {
                     if (re4_leon_pos(&gx, &gz)) {
                         gd = re4_distf(cx - gx, cz - gz);
                     }
-                    LOGF("   Ashley x=%.1f z=%.1f | Leon x=%.1f z=%.1f d=%.0f | stick izq=%d,%d der=%d | escrituras=%lu reescrituras=%lu\n",
-                         cx, cz, gx, gz, gd, lx, ly, rx, g_ash_writes, g_ash_rewritten);
+                    LOGF("   Ashley x=%.1f z=%.1f | Leon x=%.1f z=%.1f d=%.0f | stick izq=%d,%d der=%d | escrituras=%lu reescrituras=%lu | camara %s %.0f grados\n",
+                         cx, cz, gx, gz, gd, lx, ly, rx, g_ash_writes, g_ash_rewritten,
+                         g_cam_ok ? "fija" : "sin medir", g_cam_yaw * 57.2958f);
                     log_flush();
                 }
             }
