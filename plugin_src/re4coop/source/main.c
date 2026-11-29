@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000131; // 1.34
+attr_public uint32_t g_pluginVersion = 0x00000132; // 1.35
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.34"
+#define RE4COOP_VER_STR "1.35"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -662,6 +662,81 @@ static void re4_probe_ctor_sites(void) {
     }
 }
 
+// ---- v1.35: QUIEN LLAMA AL CREADOR ----
+//
+// La sonda de la 1.34 dio el CONSTRUCTOR de cada personaje, y al leer sus bytes salio una cosa
+// muy buena: solo quiere UNA cosa, en rdi (el primer registro de argumentos): la direccion del
+// trozo de memoria donde va el objeto. No pide ancho, ni alto, ni numero de personaje: el
+// constructor rellena ese bloque, le pone su tabla de clase y ya esta.
+//
+// Lo que falta es saber QUIEN le da ese bloque: el sitio del juego que llama al constructor.
+// Ese sitio es el "fabricante" del personaje, y ahi se ve de donde saca la memoria (que funcion
+// reserva) y como elige la clase. Para eso esta este rastreo: se recorre TODO el codigo del
+// juego buscando llamadas (0xE8 = call relativo) y saltos (0xE9) cuyo destino sea el
+// constructor de Krauser. Donde aparezcan, se vuelcan los bytes de alrededor con las llamadas
+// ya resueltas, y ahi esta el que reserva la memoria.
+//
+// Direccion del constructor de cPlKlauser en esta version del juego (CUSA04885 v01.01):
+// el sitio que carga su vtable es +0x37064f y la funcion empieza justo antes, con el
+// clasico "55 48 89 e5" (push rbp / mov rbp,rsp).
+#define RE4_KLAUSER_CTOR  0x000370640ULL
+#define RE4_CALLERS_MAX   6
+#define RE4_CALLER_BEFORE 96
+#define RE4_CALLER_AFTER  48
+
+static void re4_dump_window(uintptr_t lo, uintptr_t hi, uintptr_t ref) {
+    for (uintptr_t a = lo; a < hi; a += 16) {
+        LOGF("      %+6ld:", (long)(a - ref));
+        for (int k = 0; k < 16; k++) {
+            LOGF(" %02x", (unsigned int)*(const unsigned char *)(a + (uintptr_t)k));
+        }
+        LOGF("\n");
+    }
+    for (uintptr_t a = lo; a + 5 < hi; a++) {
+        const unsigned char *p = (const unsigned char *)a;
+        if (p[0] != 0xE8 && p[0] != 0xE9) {
+            continue;
+        }
+        int32_t rel = re4_rd32(p + 1);
+        uintptr_t t = (uintptr_t)((int64_t)a + 5 + (int64_t)rel);
+        LOGF("      %s desde %+ld -> +0x%llx\n", p[0] == 0xE8 ? "llamada" : "salto",
+             (long)(a - ref), (unsigned long long)(t - g_base));
+    }
+}
+
+static void re4_scan_callers(uintptr_t target_off, const char *label) {
+    uintptr_t target = g_base + target_off;
+    LOGF("\n== QUIEN LLAMA AL CREADOR de %s (+0x%llx) ==\n", label,
+         (unsigned long long)target_off);
+    LOGF("   Aqui se ve el fabricante: el que reserva la memoria y elige la clase.\n");
+    int found = 0;
+    for (uintptr_t a = g_code_lo; a + 5 < g_code_hi; a++) {
+        const unsigned char *p = (const unsigned char *)a;
+        if (p[0] != 0xE8 && p[0] != 0xE9) {
+            continue;
+        }
+        int32_t rel = re4_rd32(p + 1);
+        uintptr_t t = (uintptr_t)((int64_t)a + 5 + (int64_t)rel);
+        if (t != target) {
+            continue;
+        }
+        found++;
+        if (found > RE4_CALLERS_MAX) {
+            continue;
+        }
+        LOGF("   %s al creador desde +0x%llx\n", p[0] == 0xE8 ? "llamada" : "salto",
+             (unsigned long long)(a - g_base));
+        uintptr_t lo = (a > g_code_lo + RE4_CALLER_BEFORE) ? a - RE4_CALLER_BEFORE : g_code_lo;
+        uintptr_t hi = (a + RE4_CALLER_AFTER < g_code_hi) ? a + RE4_CALLER_AFTER : g_code_hi;
+        re4_dump_window(lo, hi, a);
+        log_flush();
+    }
+    LOGF("   total: %d sitio(s) que llaman al creador de %s\n", found, label);
+    if (found == 0) {
+        LOGF("   (ninguno directo: puede llamarse a traves de la tabla de la clase)\n");
+    }
+}
+
 static void re4_write_static_report(void) {
     int named = 0;
     for (int i = 0; i < g_ncen; i++) {
@@ -705,6 +780,9 @@ static void re4_write_static_report(void) {
 
     // v1.34: la sonda. Va al final para que el log siga teniendo arriba lo de siempre.
     re4_probe_ctor_sites();
+    // v1.35: y quien llama al creador de Krauser (el que le da la memoria).
+    re4_scan_callers(RE4_KLAUSER_CTOR, "cPlKlauser");
+    log_flush();
 }
 
 // ---------------------------------------------------------------- escaneo en vivo (ya jugando)
@@ -3536,6 +3614,103 @@ static int re4_ashley_valid(void) {
     return *(volatile uint64_t *)(uintptr_t)g_ash_obj == (uint64_t)g_ash_vt;
 }
 
+// ---- v1.35: EL PRIMER INTENTO DE CREAR A KRAUSER (modo laboratorio) ----
+//
+// El constructor, leido en la sonda de la 1.34, es de lo mas simple:
+//
+//     55                  push rbp
+//     48 89 e5            mov  rbp,rsp
+//     41 56               push r14
+//     53                  push rbx
+//     48 89 fb            mov  rbx,rdi        <- rdi = el bloque de memoria del objeto
+//     e8 ...              call +0x361da0      <- preparar lo comun a todos los personajes
+//     48 8d 05 ...        lea  rax,[vtable]
+//     48 83 c0 10         add  rax,0x10
+//     48 89 03            mov  [rbx],rax      <- su tabla de clase
+//     ...
+//
+// O sea: `void crear_krauser(void *memoria)`. No pide ancho ni numero de personaje: solo un
+// bloque en blanco. La 1.35 se lo da: un bloque del propio plugin puesto a cero, y despues le
+// copia la posicion y el angulo de Leon. Si el juego lo acepta, el mando 2 lo lleva como en
+// Mercenarios, pero esta vez en el prologo.
+//
+// AVISO: es un experimento y se pulsa a mano, no sale solo. El bloque es del plugin, no del
+// juego, asi que si el juego lo borra o cambia de escena puede caerse. Por eso cada paso se
+// escribe en el log ANTES de darlo: si se cae, la ultima linea dice donde se quedo.
+#define RE4_SPAWN_BYTES 0x10000
+#define RE4_BTN_L3 0x00000002u   // clic del stick izquierdo
+#define RE4_BTN_L1 0x00000400u
+#define RE4_BTN_R1 0x00000800u
+
+static unsigned char g_spawn_mem[RE4_SPAWN_BYTES] __attribute__((aligned(64)));
+static int g_spawn_done;      // ya se intento una vez (no se repite)
+static int g_combo_prev;      // el combo estaba pulsado en la comprobacion anterior
+
+static void re4_zero_mem(unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        p[i] = 0;
+    }
+}
+
+static uintptr_t re4_spawn_klauser(void) {
+    if (g_spawn_done) {
+        return 0;
+    }
+    uintptr_t leon = re4_leon_known();
+    if (leon == 0) {
+        LOGF("   laboratorio: aun no veo a Leon; no creo nada (pulsa el combo otra vez en unos s)\n");
+        log_flush();
+        return 0;
+    }
+    g_spawn_done = 1;
+    float lx = re4_bits_to_float(re4_field_bits(leon, 0x24));
+    float ly = re4_bits_to_float(re4_field_bits(leon, 0x28));
+    float lz = re4_bits_to_float(re4_field_bits(leon, 0x44));
+    float la = re4_bits_to_float(re4_field_bits(leon, 0xb4));
+    LOGF("\n== LABORATORIO v1.35: pedirle al juego un KRAUSER de verdad ==\n");
+    LOGF("   Leon de referencia: obj=0x%llx x=%.1f y=%.1f z=%.1f angulo=%.3f\n",
+         (unsigned long long)leon, lx, ly, lz, la);
+    LOGF("   el constructor +0x%llx solo quiere la direccion de la memoria (rdi)\n",
+         (unsigned long long)RE4_KLAUSER_CTOR);
+    LOGF("   1) bloque propio del plugin, puesto a cero: 0x%llx (%d bytes)\n",
+         (unsigned long long)(uintptr_t)g_spawn_mem, RE4_SPAWN_BYTES);
+    log_flush();
+    re4_zero_mem(g_spawn_mem, RE4_SPAWN_BYTES);
+    LOGF("   2) llamando al constructor... (si el juego se cae, esta linea es la ultima)\n");
+    log_flush();
+    typedef void (*Re4Ctor)(void *);
+    Re4Ctor ctor = (Re4Ctor)(uintptr_t)(g_base + RE4_KLAUSER_CTOR);
+    ctor((void *)g_spawn_mem);
+    uintptr_t o = (uintptr_t)g_spawn_mem;
+    uint64_t vt = re4_rd64((const unsigned char *)o);
+    LOGF("      volvio. tabla de clase del objeto nuevo = 0x%llx (la de Krauser es 0x%llx)\n",
+         (unsigned long long)vt, (unsigned long long)g_ash_vt);
+    log_flush();
+    // 3) al lado de Leon (150 unidades a un costado, para no nacer dentro de el).
+    float a = re4_wrapf(la);
+    float nx = lx + re4_cosf(a) * 150.0f;
+    float nz = lz + re4_sinf(a) * 150.0f;
+    re4_set_field(o, 0x24, re4_float_to_bits(nx));
+    re4_set_field(o, 0x28, re4_float_to_bits(ly));
+    re4_set_field(o, 0x44, re4_float_to_bits(nz));
+    re4_set_field(o, 0xb4, re4_float_to_bits(a));
+    re4_set_field(o, 0x18, re4_float_to_bits(re4_cosf(a)));
+    re4_set_field(o, 0x20, re4_float_to_bits(re4_sinf(a)));
+    re4_set_field(o, 0x38, re4_float_to_bits(-re4_sinf(a)));
+    re4_set_field(o, 0x40, re4_float_to_bits(re4_cosf(a)));
+    re4_set_field(o, 0x0a4, re4_float_to_bits(nx));
+    re4_set_field(o, 0x0ac, re4_float_to_bits(nz));
+    re4_set_field(o, 0x128, re4_float_to_bits(nx));
+    re4_set_field(o, 0x130, re4_float_to_bits(nz));
+    LOGF("   3) puesto al lado de Leon: x=%.1f y=%.1f z=%.1f angulo=%.3f\n", nx, ly, nz, a);
+    LOGF("   4) desde ahora el mando 2 lleva a ESTE Krauser. Muevelo con el stick izquierdo.\n");
+    LOGF("      Tabla del objeto nuevo: 0x%llx | si el juego lo ignora, el bloque de arriba\n",
+         (unsigned long long)vt);
+    LOGF("      (quien llama al creador y con que memoria) es el camino bueno.\n");
+    log_flush();
+    return o;
+}
+
 // Hilo propio: busca a Ashley cada 8 s hasta que aparece, y desde ahi la mueve con el mando 2.
 // Deja una linea cada 5 s en el log, para saber si anda, hacia donde y si el juego se la
 // queda reescribiendo (las "reescrituras").
@@ -3631,6 +3806,41 @@ static void *re4_ashley_thread(void *arg) {
             g_ash_pushing = 0;
             g_ash_push_ticks = 0;
             g_ash_push_fails = 0;
+        }
+        // v1.35: EL LABORATORIO. Combo en el MANDO 2: L1 + R1 + L3 (clic del stick izquierdo).
+        // Solo se mira mientras el mando 2 no lleva a nadie, o sea en el prologo. Al pulsarlo se
+        // le pide al juego un Krauser nuevo y, si sale, el mando 2 pasa a llevarlo.
+        if (!g_ash_on && !g_spawn_done && g_pad_read != NULL && g_hook_handle >= 0 &&
+            (i % 4) == 0) {
+            unsigned char pb[RE4_PAD_BYTES];
+            if (g_pad_read(g_hook_handle, pb) == 0) {
+                uint32_t b = re4_rd32(pb + RE4_PAD_BTN);
+                int combo = ((b & RE4_BTN_L1) && (b & RE4_BTN_R1) && (b & RE4_BTN_L3)) ? 1 : 0;
+                if (combo && !g_combo_prev) {
+                    g_combo_prev = 1;
+                    LOGF("\n   laboratorio: combo L1+R1+L3 (botones 0x%08x)\n", (unsigned int)b);
+                    log_flush();
+                    uintptr_t o = re4_spawn_klauser();
+                    if (o != 0) {
+                        uint64_t vt = re4_rd64((const unsigned char *)o);
+                        g_ash_obj = o;
+                        g_ash_vt = (uintptr_t)vt;
+                        g_ash_on = 1;
+                        g_ash_have_want = 0;
+                        g_ash_tgt_ok = 0;
+                        g_ash_pushing = 0;
+                        g_ash_push_ticks = 0;
+                        g_ash_push_fails = 0;
+                        g_ash_map_ok = 0;
+                        LOGF("   laboratorio: Krauser nuevo adoptado (obj=0x%llx, clase 0x%llx)\n",
+                             (unsigned long long)o, (unsigned long long)vt);
+                        log_flush();
+                        notify_step(7, "KRAUSER CREADO: prueba a moverlo con el mando 2");
+                    }
+                } else if (!combo) {
+                    g_combo_prev = 0;
+                }
+            }
         }
         if ((i % ((long)RE4_ASH_HZ * 8L)) == 0) {
             if (g_ash_obj != 0 && !re4_ashley_valid()) {
