@@ -7,17 +7,32 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000139; // 1.39
+attr_public uint32_t g_pluginVersion = 0x00000140; // 1.40
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.39"
+#define RE4COOP_VER_STR "1.40"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
 // se juega. Ponlo a 0 solo si algun dia hay que volver a medir cosas.
 #ifndef RE4COOP_GAME_MODE
 #define RE4COOP_GAME_MODE 1
+#endif
+
+// v1.40: MODO LIMPIO. La 1.39 traia dos cosas funcionando de fondo que estorbaban al que
+// solo queria medir: un hilo que buscaba a Ashley cada 8 segundos (recorriendo media memoria
+// del juego, de ahi los tirones) y el enganche del mando 2 en la entrada del juego. En
+// Mercenarios eso se notaba y ademas ensuciaba la prueba.
+//
+// Con esto a 1 el plugin NO toca el juego para nada:
+//   - el mando 1 juega como siempre, el juego recibe lo que manda el mando 1,
+//   - no se busca a nadie ni se recorre memoria en segundo plano (nada de tirones),
+//   - la sonda solo se lanza cuando TU pulsas el combo, y solo lee,
+//   - cada pulsacion empieza un archivo nuevo, sin restos de la anterior.
+// Ponlo a 0 solo si algun dia quieres volver al comportamiento de la 1.39.
+#ifndef RE4COOP_LIMPIO
+#define RE4COOP_LIMPIO 1
 #endif
 
 // Archivos de salida: los copias de la PS4 a la PC y me los pasas.
@@ -2275,6 +2290,7 @@ extern int re4_mprotect(void *addr, size_t len, int prot) __asm__("sceKernelMpro
 #define RE4_HOOK_LOG_MAX 8
 
 static int g_hook_handle = -1;      // handle del mando 2 (el que manda ahora)
+static int g_game_handle = -1;      // v1.40: con que mando lee el juego (lo aprende el gancho)
 static unsigned long g_hook_calls;  // veces que el juego pidio el mando
 static unsigned long g_hook_used;   // veces que fueron los datos del mando 2
 static unsigned char g_hook_p2[RE4_PAD_BYTES];
@@ -2314,6 +2330,16 @@ static void re4_hook_merge(int handle, void *data) {
     if (data == NULL) {
         return;
     }
+#if RE4COOP_LIMPIO
+    // v1.40 MODO LIMPIO: el gancho no cambia NI UN BYTE. Solo apunta con que mando lee el
+    // juego (para poder lanzar la sonda tambien desde el mando 1) y se aparta. Asi el juego
+    // recibe su mando tal cual, como si el plugin no estuviera instalado.
+    g_hook_calls++;
+    if (handle >= 0 && (g_hook_handle < 0 || handle != g_hook_handle)) {
+        g_game_handle = handle;
+    }
+    return;
+#endif
     g_hook_calls++;
     // v1.28: se apunta lo que empuja el mando 1 (solo se apunta, no se cambia nada). Con eso
     // se aprende hacia donde queda "adelante" en la camara: ver re4_cam_calib_tick.
@@ -4728,7 +4754,12 @@ static void re4_pool_volcar(uintptr_t leon) {
                  (leon_map && leon_bits[off / 4] != v) ? "*" : "");
         }
         LOGF("   (%d en total)\n", nums);
-        if (k < 6) {
+        if (k == 0) {
+            // v1.40: del jugador se vuelca un bloque mas grande. Dos partidas distintas (Leon
+            // en la campana contra Krauser en Mercenarios) se comparan byte a byte y se ve
+            // QUE cambia al cambiar de personaje: eso es "quien soy".
+            re4_hex_dump(o, 0x100, "el jugador, 0x100 bytes");
+        } else if (k < 6) {
             re4_hex_dump(o, 0x90, "los primeros 0x90 bytes");
         }
         log_flush();
@@ -4736,6 +4767,176 @@ static void re4_pool_volcar(uintptr_t leon) {
     LOGF("\n   fin del pool. Lo que se busca: un campo pequeno que en Leon valga 0 y en los\n");
     LOGF("   enemigos otra cosa (el personaje) y otro al lado (el traje).\n");
     log_flush();
+}
+
+// ---------------------------------------------------------------- v1.40: modo limpio
+//
+// Todo lo de aqui abajo es para poder medir sin que el plugin estorbe. Nada de esto escribe
+// en la memoria del juego ni cambia lo que recibe el juego: solo lee y apunta en el scan.
+
+static int g_sonda_n;   // cuantas sondas se han lanzado en esta partida
+
+// El boton que hay pulsado en un mando, leido por nosotros (no por el juego).
+static int re4_botones_de(int handle, uint32_t *out) {
+    unsigned char pb[RE4_PAD_BYTES];
+    if (out == NULL || g_pad_read == NULL || handle < 0) {
+        return 0;
+    }
+    for (int k = 0; k < RE4_PAD_BYTES; k++) {
+        pb[k] = 0;
+    }
+    if (g_pad_read(handle, pb) != 0) {
+        return 0;
+    }
+    *out = 0;
+    __builtin_memcpy(out, pb + RE4_PAD_BTN, 4);
+    return 1;
+}
+
+// v1.40: EL ARBOL del jugador. El objeto del jugador (los primeros 0x100 bytes) se mira
+// palabra a palabra; cada puntero que apunte a memoria de trabajo del juego se sigue UN paso
+// y se vuelca lo que hay al otro lado, con su texto si lo tiene. Es donde tiene que estar
+// "quien soy": la ficha del modelo, el traje y el archivo de personaje.
+static void re4_arbol(uintptr_t obj, const char *quien) {
+    char texto[64];
+    LOGF("\n== EL ARBOL de %s (obj=0x%llx) ==\n", quien, (unsigned long long)obj);
+    LOGF("   cada puntero del objeto y lo que hay al otro lado (0x20 bytes y su texto)\n");
+    for (int off = 0; off < 0x100; off += 8) {
+        uint64_t v = *(volatile uint64_t *)(obj + (uintptr_t)off);
+        if (v < 0x100000000ULL || (v & 7) != 0 || v >= 0x0000080000000000ULL) {
+            continue;
+        }
+        if (re4_in_module((uintptr_t)v)) {
+            continue;
+        }
+        if (!re4_ash_ok((uintptr_t)v, 0x40)) {
+            continue;
+        }
+        LOGF("   +%03x -> 0x%llx:", off, (unsigned long long)v);
+        for (int k = 0; k < 0x20; k++) {
+            LOGF(" %02x", (unsigned int)*(const unsigned char *)((uintptr_t)v + (uintptr_t)k));
+        }
+        LOGF("\n");
+        texto[0] = 0;
+        re4_texto_en((uintptr_t)v, 0x40, texto, (int)sizeof texto);
+        if (texto[0] != 0) {
+            LOGF("        texto: \"%s\"\n", texto);
+        }
+    }
+    log_flush();
+}
+
+// v1.40: la ficha del modelo del jugador, entera y con su texto. Si al cambiar de personaje
+// cambia el numero de ficha, aqui se ve; y si no cambia, tambien se ve (y eso ya dice algo).
+static void re4_ficha_volcar(uintptr_t obj) {
+    uintptr_t f = re4_ficha_de(obj);
+    char texto[96];
+    int idx;
+    uint64_t datos = 0;
+    if (f == 0 || !re4_es_ficha((uint64_t)f) || g_cat_step == 0) {
+        LOGF("\n   (el jugador no tiene ficha en el catalogo de modelos)\n");
+        log_flush();
+        return;
+    }
+    idx = (int)((f - g_cat_arr) / (uintptr_t)g_cat_step);
+    LOGF("\n== LA FICHA del jugador: numero %d de 0x%x ==\n", idx, (unsigned int)g_cat_cnt);
+    LOGF("   0x%llx:", (unsigned long long)f);
+    for (int k = 0; k < 0x40; k++) {
+        LOGF(" %02x", (unsigned int)*(const unsigned char *)(f + (uintptr_t)k));
+    }
+    LOGF("\n");
+    texto[0] = 0;
+    if (re4_qword(f + 0x18, &datos) && datos != 0) {
+        re4_texto_en((uintptr_t)datos, 0x60, texto, (int)sizeof texto);
+    }
+    if (texto[0] == 0) {
+        re4_texto_en(f, 0x60, texto, (int)sizeof texto);
+    }
+    LOGF("   texto de la ficha: \"%s\"\n", texto);
+    log_flush();
+}
+
+static void re4_sonda_40(void) {
+    uintptr_t jugador;
+    LOGF("\n== SONDA v" RE4COOP_VER_STR ": modo limpio, SOLO LECTURA ==\n");
+    LOGF("   El juego no se toca: ni el mando, ni la memoria, ni nada. Solo se mira.\n");
+    log_flush();
+    jugador = re4_leon_known();
+    LOGF("   el jugador (la clase de Leon): obj=0x%llx\n", (unsigned long long)jugador);
+    if (!re4_catalogo_prep()) {
+        LOGF("   no pude leer el catalogo de modelos: las fichas saldran sin nombre\n");
+    }
+    log_flush();
+    re4_tipo_buscar();
+    re4_pool_volcar(jugador);
+    if (jugador != 0) {
+        re4_ficha_volcar(jugador);
+        re4_arbol(jugador, "el jugador");
+    }
+    notify_step(8, "sonda limpia hecha: el scan esta en /data/GoldHEN");
+    log_flush();
+}
+
+// Mira los dos mandos (el del invitado y el del juego) buscando el combo. En cuanto aparece,
+// EMPIEZA UN ARCHIVO NUEVO y lanza la sonda. Nada de esto escribe en el juego.
+static void re4_combo_poll(void) {
+    uint32_t b2 = 0;
+    uint32_t b1 = 0;
+    int ok2 = 0;
+    int ok1 = 0;
+    int pad1 = 0;
+    int combo = 0;
+
+    if (g_pad_n > 0) {
+        ok2 = re4_botones_de(g_pad_handle[0], &b2);
+    }
+    if (g_game_handle >= 0 && (g_pad_n == 0 || g_game_handle != g_pad_handle[0])) {
+        ok1 = re4_botones_de(g_game_handle, &b1);
+    }
+    if (ok2 && (b2 & RE4_BTN_L1) && (b2 & RE4_BTN_R1) && (b2 & RE4_BTN_L3)) {
+        combo = 1;
+    }
+    if (ok1 && (b1 & RE4_BTN_L1) && (b1 & RE4_BTN_R1) && (b1 & RE4_BTN_L3)) {
+        combo = 1;
+        pad1 = 1;
+    }
+    if (combo && !g_combo_prev) {
+        g_combo_prev = 1;
+        log_close();                    // lo anterior ya esta escrito
+        log_open(RE4COOP_SCAN_PATH);    // v1.40: cada pulsacion = un scan nuevo y limpio
+        g_sonda_n++;
+        LOGF("==== re4coop v" RE4COOP_VER_STR " sonda #%d (pulsada con el %s) ====\n",
+             g_sonda_n, pad1 ? "MANDO 1" : "MANDO 2");
+        LOGF("build: %s\n   modo limpio: el juego queda intacto\n", BUILD_ID);
+        log_flush();
+        re4_sonda_40();
+    } else if (!combo) {
+        g_combo_prev = 0;
+    }
+}
+
+// Hilo de la sonda en modo limpio: no busca nada por su cuenta, solo espera a que pulses.
+static void *re4_sonda_thread(void *arg) {
+    (void)arg;
+    int fast = (re4_usleep(1000) == 0) ? 1 : 0;
+    long total = (long)(60 * 45) * 30L;
+    LOGF("\n== MODO LIMPIO v" RE4COOP_VER_STR ": el juego queda intacto ==\n");
+    LOGF("   el mando 1 juega como siempre; el 2 solo sirve para lanzar la sonda.\n");
+    LOGF("   combo: L1 + R1 + L3 (clic del stick izquierdo), en cualquiera de los dos mandos.\n");
+    LOGF("   cada pulsacion empieza un archivo nuevo: re4coop_scan.txt\n");
+    log_flush();
+    notify_step(7, "L1+R1+L3 (en cualquier mando) = sonda nueva");
+    for (long i = 0; i < total; i++) {
+        re4_combo_poll();
+        if (fast) {
+            re4_usleep(1000000u / 30u);
+        } else if (((i + 1) % 30) == 0) {
+            re4_sleep(1);
+        }
+    }
+    LOGF("   fin del hilo de la sonda (45 minutos)\n");
+    log_flush();
+    return NULL;
 }
 
 static void re4_sonda_39(void) {
@@ -5175,6 +5376,10 @@ static int re4_inp_redirect(int slot, int step_no) {
     g_hook_calls = 0;
     g_hook_used = 0;
     LOGF("\n== ENTRADA: el mando 2 (handle %d) pasa a ser el mando del juego ==\n", g_hook_handle);
+#if RE4COOP_LIMPIO
+    LOGF("   MODO LIMPIO: el gancho se pone solo para saber con que mando lee el juego.\n");
+    LOGF("   No cambia nada de lo que devuelve: el juego recibe su mando tal cual.\n");
+#endif
     LOGF("   scePadReadState 0x%llx -> nuestra 0x%llx\n",
          (unsigned long long)(uintptr_t)g_pad_read, (unsigned long long)(uintptr_t)&re4_pad_hook);
     int n = re4_hook_patch((uintptr_t)g_pad_read, (uintptr_t)&re4_pad_hook, "scePadReadState");
@@ -5298,6 +5503,22 @@ static void *re4_scan_thread(void *arg) {
             log_flush();
         }
         if (slot >= 0 && re4_inp_redirect(slot, 4) > 0) {
+#if RE4COOP_LIMPIO
+            // v1.40: modo limpio. Nada de buscar a Ashley ni a Krauser de fondo (eso era lo
+            // que hacia tirones y lo que te movia al personaje). Solo el hilo de la sonda,
+            // que espera a que pulses y no toca el juego.
+            notify_step(5, "MODO LIMPIO: el juego intacto; L1+R1+L3 = sonda");
+            {
+                void *th = NULL;
+                int r = re4_thread_create(&th, NULL, re4_sonda_thread, NULL, "re4coop_sonda");
+                if (r != 0) {
+                    LOGF("   no pude arrancar el hilo de la sonda (0x%08X)\n", (unsigned int)r);
+                } else {
+                    LOGF("   hilo de la sonda en marcha (modo limpio, sin buscar nada)\n");
+                }
+                log_flush();
+            }
+#else
             notify_step(5, "LISTO: mando 1 = Leon y mando 2 = Krauser cuando aparezca");
             // v1.21: hilo aparte para Ashley. Va antes de re4_hook_keep porque ese se queda
             // dando vueltas media hora.
@@ -5311,6 +5532,7 @@ static void *re4_scan_thread(void *arg) {
                 }
                 log_flush();
             }
+#endif
             re4_hook_keep();
         } else if (slot >= 0) {
             notify_step(6, "no pude enganchar el mando 2: queda anotado en el log");
