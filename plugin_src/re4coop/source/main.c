@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000120; // 1.32
+attr_public uint32_t g_pluginVersion = 0x00000130; // 1.33
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.32"
+#define RE4COOP_VER_STR "1.33"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2274,7 +2274,7 @@ static void re4_hook_keep(void) {
 // andando con el mando 1. Durante la espera el mando 2 sigue jugando con Leon, como siempre,
 // y el plugin no busca nada (asi no se engancha a un muñeco de la escena anterior ni gasta
 // tiempo en los menus). Cumplido el plazo, busca cada 8 s sin parar hasta encontrarlo.
-#define RE4_ASH_WAIT_SEC 120
+#define RE4_ASH_WAIT_SEC 20    // v1.33: en Mercenarios ya estas jugando a los 10 s
 #define RE4_ASH_SPEED 1100.0f
 #define RE4_ASH_DEAD  30
 #define RE4_ASH_MAXC     8
@@ -2327,12 +2327,23 @@ static uintptr_t g_ash_vts[RE4_ASH_VT_MAX];   // cPlAshley, cSubAshley, ...
 static int g_ash_nvts;
 static uintptr_t g_ash_pick_vt;               // la clase de la candidata elegida
 
-#define RE4_PC_MAX 14
-#define RE4_PC_OBJ 4
+#define RE4_PC_MAX 40
+#define RE4_PC_OBJ 3
 static uintptr_t g_pc_vt[RE4_PC_MAX];         // tablas de las clases de personaje
 static int g_pc_n;
 static uintptr_t g_pc_obj[RE4_PC_MAX][RE4_PC_OBJ];
 static int g_pc_cnt[RE4_PC_MAX];
+static int g_scan_n;                          // v1.33: cuantas busquedas se llevan hechas
+
+// v1.33: memoria corta para saber si un objeto SE MUEVE (su sitio en la vuelta anterior).
+// Un muñeco vivo cambia de sitio; una plantilla dormida no. Asi se distingue al jugador
+// (o a Krauser andando) de un objeto de pega sin tener que adivinar.
+#define RE4_MOV_MAX 24
+static uintptr_t g_mov_obj[RE4_MOV_MAX];
+static float g_mov_x[RE4_MOV_MAX];
+static float g_mov_z[RE4_MOV_MAX];
+static int g_mov_n;
+static int g_mov_i;
 
 static int re4_ash_ok(uintptr_t a, size_t len);
 static float re4_distf(float dx, float dz);
@@ -2385,7 +2396,14 @@ static void re4_pc_init(void) {
             continue;
         }
         const char *nm = re4_cen_name(i);
-        if (!re4_contains(nm, "cPl") && !re4_contains(nm, "cSub")) {
+        if (!re4_contains(nm, "cPl") && !re4_contains(nm, "cSub") &&
+            !re4_contains(nm, "cEm")) {
+            continue;
+        }
+        // v1.33: gestores y cachivaches de daño no son muñecos (no tienen su posicion).
+        if (re4_contains(nm, "Mgr") || re4_contains(nm, "Box") || re4_contains(nm, "Hit") ||
+            re4_contains(nm, "Item") || re4_contains(nm, "Mark") ||
+            re4_contains(nm, "Window") || re4_contains(nm, "Obj")) {
             continue;
         }
         uintptr_t a = g_cen[i].addr;
@@ -2470,22 +2488,88 @@ static void re4_pc_classes_log(void) {
     LOGF("\n");
 }
 
-// Lo que hay de verdad ahora mismo: "personaje cSubAshley: 2 0x... 0x...". Si no sale
-// ninguna linea, en esa escena no hay ningun personaje de esas clases.
-static void re4_pc_report(int have_leon, float lx, float lz) {
+// v1.33: EL RADAR.
+//
+// La 1.32 buscaba una clase con "Klaus" en el nombre y en la pelea de jefe no encontraba
+// nada, ni siquiera con Krauser disparando a la cara: en su pelea Krauser NO es cPlKlauser
+// (esa es su clase jugable, la de Mercenarios), sino un ENEMIGO de clase cEm*. Por eso el
+// buscador por nombre pasaba de largo.
+// Esto ya no busca ningun nombre: apunta todos los muñecos de la escena (cPl, cSub y los
+// cEm), con su clase, su sitio, lo lejos que estan de Leon y lo que se han movido desde la
+// vuelta anterior. En Mercenarios saldra cPlKlauser moviendose (el jugador); en la pelea de
+// jefe saldra la clase cEm que sea Krauser, cerca de Leon. Con ese nombre se remata.
+#define RE4_RADAR_LINES 12
+
+// Cuanto se ha movido ese objeto desde la ultima vuelta (-1 si es la primera vez que se ve).
+static float re4_mov_note(uintptr_t o, float x, float z) {
+    int slot = -1;
+    for (int i = 0; i < g_mov_n; i++) {
+        if (g_mov_obj[i] == o) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        if (g_mov_n < RE4_MOV_MAX) {
+            slot = g_mov_n++;
+        } else {
+            slot = g_mov_i;
+            g_mov_i = (g_mov_i + 1) % RE4_MOV_MAX;
+        }
+        g_mov_obj[slot] = o;
+        g_mov_x[slot] = x;
+        g_mov_z[slot] = z;
+        return -1.0f;
+    }
+    float m = re4_distf(x - g_mov_x[slot], z - g_mov_z[slot]);
+    g_mov_x[slot] = x;
+    g_mov_z[slot] = z;
+    return m;
+}
+
+static void re4_pc_report(int have_leon, float lx, float lz, int verbose) {
     int any = 0;
+    int total = 0;
+    int classes = 0;
+    int lines = 0;
     for (int i = 0; i < g_pc_n; i++) {
         if (g_pc_cnt[i] == 0) {
             continue;
         }
         any = 1;
-        LOGF("   personaje %s: %d\n", re4_ash_vt_name(g_pc_vt[i]), g_pc_cnt[i]);
+        classes++;
+        total += g_pc_cnt[i];
+    }
+    if (!any) {
+        LOGF("   radar: ningun personaje (cPl/cSub/cEm) apuntado por el juego ahora mismo\n");
+        return;
+    }
+    if (!verbose) {
+        // Vuelta rapida: solo el recuento por clase, para no llenar el archivo.
+        LOGF("   radar: %d objeto(s) de personaje;", total);
+        for (int i = 0; i < g_pc_n; i++) {
+            if (g_pc_cnt[i] != 0) {
+                LOGF(" %s(%d)", re4_ash_vt_name(g_pc_vt[i]), g_pc_cnt[i]);
+            }
+        }
+        LOGF("\n");
+        return;
+    }
+    LOGF("   radar: %d objeto(s) en %d clase(s); se listan hasta %d clases\n", total, classes,
+         RE4_RADAR_LINES);
+    for (int i = 0; i < g_pc_n && lines < RE4_RADAR_LINES; i++) {
+        if (g_pc_cnt[i] == 0) {
+            continue;
+        }
+        lines++;
+        LOGF("      %s: %d objeto(s)\n", re4_ash_vt_name(g_pc_vt[i]), g_pc_cnt[i]);
         for (int k = 0; k < RE4_PC_OBJ && k < g_pc_cnt[i]; k++) {
             uintptr_t o = g_pc_obj[i][k];
             float x = 0.0f;
             float y = 0.0f;
             float z = 0.0f;
             float d = -1.0f;
+            float mv = -1.0f;
             if (re4_ash_ok(o, 0x48)) {
                 x = re4_bits_to_float(re4_field_bits(o, 0x24));
                 y = re4_bits_to_float(re4_field_bits(o, 0x28));
@@ -2493,13 +2577,11 @@ static void re4_pc_report(int have_leon, float lx, float lz) {
                 if (have_leon) {
                     d = re4_distf(x - lx, z - lz);
                 }
+                mv = re4_mov_note(o, x, z);
             }
-            LOGF("      0x%llx x=%.0f y=%.0f z=%.0f d_leon=%.0f\n",
-                 (unsigned long long)o, x, y, z, d);
+            LOGF("         0x%llx x=%.0f y=%.0f z=%.0f d_leon=%.0f mov=%.0f\n",
+                 (unsigned long long)o, x, y, z, d, mv);
         }
-    }
-    if (!any) {
-        LOGF("   personajes: ninguno de esas clases apuntado por el juego en este momento\n");
     }
 }
 
@@ -3103,6 +3185,7 @@ static void re4_ash_map_diff(uintptr_t obj) {
 
 static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     (void)vt;
+    g_scan_n++;
     uintptr_t cand[RE4_ASH_MAXC];
     uintptr_t cslot[RE4_ASH_MAXC];
     uintptr_t cvt[RE4_ASH_MAXC];
@@ -3234,7 +3317,7 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     }
     LOGF("   Ashley: %ld punteros mirados, %ld gestores, %ld paginas probadas, %d candidatas (%d dentro de un gestor)\n",
          tried, lookups, g_ash_probes - probes0, nc, in_mgr);
-    re4_pc_report(have_leon, lx, lz);
+    re4_pc_report(have_leon, lx, lz, (g_scan_n % 4) == 1);
     if (nc == 0) {
         return 0;
     }
@@ -3341,12 +3424,15 @@ static void *re4_ashley_thread(void *arg) {
     g_ash_vt = re4_vtable_of_class("cPlKlauser");
     re4_ash_vts_init();
     re4_pc_init();
-    LOGF("\n== ASHLEY: %d clase(s) con \"Ashley\" en el nombre (cPlAshley 0x%llx) ==\n",
+    LOGF("\n== KRAUSER: %d clase(s) con \"Klaus\" en el nombre (objetivo 0x%llx) ==\n",
          g_ash_nvts, (unsigned long long)g_ash_vt);
     for (int i = 0; i < g_ash_nvts; i++) {
-        LOGF("   Ashley: clase %s vtable 0x%llx\n",
+        LOGF("   objetivo: clase %s vtable 0x%llx\n",
              re4_ash_vt_name(g_ash_vts[i]), (unsigned long long)g_ash_vts[i]);
     }
+    LOGF("   en su pelea de jefe Krauser es un ENEMIGO (clase cEm*), no cPlKlauser: por eso\n");
+    LOGF("   la busqueda por nombre no lo ve. El radar de abajo lista todas las clases de\n");
+    LOGF("   personaje de la escena con su distancia a Leon y lo que se mueven.\n");
     re4_pc_classes_log();
     log_flush();
     if (g_ash_nvts == 0) {
@@ -3383,7 +3469,7 @@ static void *re4_ashley_thread(void *arg) {
             LOGF("\n== KRAUSER: %d s de margen para llegar hasta el (el mando 2 sigue con Leon) ==\n",
                  RE4_ASH_WAIT_SEC);
             log_flush();
-            notify_step(7, "2 minutos para llegar donde Krauser; el mando 2 sigue con Leon");
+            notify_step(7, "margen de 20 s; el mando 2 sigue con Leon mientras tanto");
         }
         int search_ok = (search_start >= 0) &&
                         (i >= search_start + (long)RE4_ASH_HZ * (long)RE4_ASH_WAIT_SEC);
