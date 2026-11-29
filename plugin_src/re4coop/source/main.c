@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000011e; // 1.30
+attr_public uint32_t g_pluginVersion = 0x0000011f; // 1.31
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.30"
+#define RE4COOP_VER_STR "1.31"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2346,7 +2346,7 @@ static void re4_ash_vts_init(void) {
         if (g_cen[i].name < 0) {
             continue;
         }
-        if (!re4_contains(re4_cen_name(i), "Ashley")) {
+        if (!re4_contains(re4_cen_name(i), "Klauser")) {
             continue;
         }
         uintptr_t a = g_cen[i].addr;
@@ -2428,11 +2428,11 @@ static int re4_ash_class(uint64_t vt) {
         return 1;
     }
     int pc = re4_pc_index(vt);
-    if (pc >= 0 && re4_contains(re4_ash_vt_name(g_pc_vt[pc]), "Ashley")) {
+    if (pc >= 0 && re4_contains(re4_ash_vt_name(g_pc_vt[pc]), "Klauser")) {
         return 1;
     }
     int ci = re4_find_cen(vt);
-    if (ci >= 0 && g_cen[ci].name >= 0 && re4_contains(re4_cen_name(ci), "Ashley")) {
+    if (ci >= 0 && g_cen[ci].name >= 0 && re4_contains(re4_cen_name(ci), "Klauser")) {
         return 1;
     }
     return 0;
@@ -3209,7 +3209,7 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     // aunque la vuelta de arriba se lo haya saltado. Asi, si el censo dice que hay una
     // cSubAshley delante, esa cSubAshley es candidata SIEMPRE, sin depender de ninguna lista.
     for (int i = 0; i < g_pc_n; i++) {
-        if (!re4_contains(re4_ash_vt_name(g_pc_vt[i]), "Ashley")) {
+        if (!re4_contains(re4_ash_vt_name(g_pc_vt[i]), "Klauser")) {
             continue;
         }
         for (int k = 0; k < RE4_PC_OBJ && k < g_pc_cnt[i]; k++) {
@@ -3332,7 +3332,7 @@ static int re4_ashley_valid(void) {
 static void *re4_ashley_thread(void *arg) {
     (void)arg;
     int fast = (re4_usleep(1000) == 0) ? 1 : 0;
-    g_ash_vt = re4_vtable_of_class("cPlAshley");
+    g_ash_vt = re4_vtable_of_class("cPlKlauser");
     re4_ash_vts_init();
     re4_pc_init();
     LOGF("\n== ASHLEY: %d clase(s) con \"Ashley\" en el nombre (cPlAshley 0x%llx) ==\n",
@@ -3426,7 +3426,7 @@ static void *re4_ashley_thread(void *arg) {
                     g_ash_map_ok = 0;
                     re4_ash_map_diff(o);          // foto inicial para ver que cambia luego
                     log_flush();
-                    notify_step(7, "ASHLEY ya es tuya: muevela con el stick IZQUIERDO del mando 2");
+                    notify_step(7, "KRAUSER ya es tuyo: muevelo con el stick IZQUIERDO del mando 2");
                 } else {
                     LOGF("   Ashley: todavia no la veo en la escena (miro otra vez en 8 s)\n");
                     log_flush();
@@ -3737,12 +3737,12 @@ static void *re4_scan_thread(void *arg) {
             log_flush();
         }
         if (slot >= 0 && re4_inp_redirect(slot, 4) > 0) {
-            notify_step(5, "LISTO: mando 1 = Leon y mando 2 = Ashley cuando aparezca");
+            notify_step(5, "LISTO: mando 1 = Leon y mando 2 = Krauser cuando aparezca");
             // v1.21: hilo aparte para Ashley. Va antes de re4_hook_keep porque ese se queda
             // dando vueltas media hora.
             {
                 void *th = NULL;
-                int r = re4_thread_create(&th, NULL, re4_ashley_thread, NULL, "re4coop_ashley");
+                int r = re4_thread_create(&th, NULL, re4_ashley_thread, NULL, "re4coop_krauser");
                 if (r != 0) {
                     LOGF("   no pude arrancar el hilo de Ashley (0x%08X)\n", (unsigned int)r);
                 } else {
