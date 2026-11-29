@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000130; // 1.33
+attr_public uint32_t g_pluginVersion = 0x00000131; // 1.34
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.33"
+#define RE4COOP_VER_STR "1.34"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -552,6 +552,116 @@ static int re4_load_segments(const Re4ModuleInfo *mi) {
     return g_nseg;
 }
 
+// ---------------------------------------------------------------- sonda del constructor (v1.34)
+//
+// PARA QUE SIRVE ESTO. El objetivo es meter al Krauser de Mercenarios en el prologo, al lado
+// de Leon. Con escribir la posicion a mano no se consigue: se desliza sin animaciones porque
+// el juego no lo esta moviendo el, solo le cambiamos el sitio. Para que tenga animaciones de
+// verdad, el objeto tiene que crearlo EL JUEGO.
+//
+// Afortunadamente el escaneo estatico ya sabe donde esta el codigo que fabrica a cada
+// personaje: es la instruccion que carga la vtable de esa clase (cPlKlauser, cPlAshley,
+// cPlAda, cPlWesker...) en un registro, justo antes de llamar al constructor. En este log
+// esas direcciones ya salian como "codigo que la usa".
+//
+// Esta sonda vuelca los bytes de alrededor de ese sitio y resuelve las llamadas relativas
+// (0xE8 = call) que encuentra: en el log sale ya el destino de la llamada, que es la funcion
+// con la que el juego crea ese personaje. Con ese destino se puede pedir un Krauser de
+// verdad, con su esqueleto y sus animaciones, sin adivinar nada.
+#define RE4_PROBE_NAMES  14
+#define RE4_PROBE_BEFORE 64
+#define RE4_PROBE_AFTER  112
+
+typedef struct { const char *name; uintptr_t vt; } ProbeEnt;
+
+// Las vtables salen del reconocimiento de esta misma version del juego (CUSA04885 v01.01).
+// Si alguna no apareciera, se busca por nombre de clase como respaldo.
+static const ProbeEnt g_probe[RE4_PROBE_NAMES] = {
+    { "cPlKlauser",  0xd28410 },
+    { "cPlLeon",     0xd28500 },
+    { "cPlAshley",   0xd28140 },
+    { "cPlAda",      0xd28050 },
+    { "cPlWesker",   0xd2a8d0 },
+    { "cPl0e",       0xd27cd8 },
+    { "cPl0f",       0xd27da8 },
+    { "cSubAshley",  0xd27ef0 },
+    { "cSubAda",     0xd27fa0 },
+    { "cSubLuis",    0xd285f0 },
+    { "cSubChar",    0xd28800 },
+    { "cSubSubLeon", 0xd28a70 },
+    { "cSubWep",     0xd27620 },
+    { "cEm10",       0xd20de0 }
+};
+
+static void re4_probe_one(const char *label, uintptr_t site) {
+    uintptr_t lo = site - RE4_PROBE_BEFORE;
+    uintptr_t hi = site + RE4_PROBE_AFTER;
+    LOGF("\n   %s: el codigo que carga su vtable esta en +0x%llx\n", label,
+         (unsigned long long)(site - g_base));
+    if (!re4_in_code(lo) || !re4_in_code(hi)) {
+        LOGF("      (fuera del codigo del juego: no se vuelca)\n");
+        return;
+    }
+    for (uintptr_t a = lo; a < hi; a += 16) {
+        LOGF("      %+5ld:", (long)(a - site));
+        for (int k = 0; k < 16; k++) {
+            LOGF(" %02x", (unsigned int)*(const unsigned char *)(a + (uintptr_t)k));
+        }
+        LOGF("\n");
+    }
+    // Las llamadas que hay alrededor, ya resueltas.
+    for (uintptr_t a = lo; a + 5 < hi; a++) {
+        const unsigned char *p = (const unsigned char *)a;
+        if (p[0] == 0xE8) {
+            int32_t rel = re4_rd32(p + 1);
+            uintptr_t t = (uintptr_t)((int64_t)a + 5 + (int64_t)rel);
+            LOGF("      llamada (0xE8) desde %+ld -> +0x%llx\n", (long)(a - site),
+                 (unsigned long long)(t - g_base));
+        } else if (p[0] == 0xFF && p[1] == 0x15) {
+            // call [rip+desplazamiento]: se lee el puntero de la tabla, si esta a la vista.
+            int32_t rel = re4_rd32(p + 2);
+            uintptr_t slot = (uintptr_t)((int64_t)a + 6 + (int64_t)rel);
+            if (re4_in_module(slot) && re4_in_code((uint64_t)a + 6)) {
+                uint64_t v = re4_rd64((const unsigned char *)slot);
+                LOGF("      llamada indirecta (0xFF15) desde %+ld -> +0x%llx\n",
+                     (long)(a - site), (unsigned long long)((uintptr_t)v - g_base));
+            }
+        }
+    }
+}
+
+static void re4_probe_ctor_sites(void) {
+    if (g_ncen == 0) {
+        return;
+    }
+    LOGF("\n== SONDA v" RE4COOP_VER_STR ": como fabrica el juego a cada personaje ==\n");
+    LOGF("   Se vuelca el codigo de alrededor del sitio que carga la vtable de la clase. Las\n");
+    LOGF("   lineas \"llamada\" son los destinos ya calculados: ahi esta el creador.\n");
+    for (int pi = 0; pi < RE4_PROBE_NAMES; pi++) {
+        int ci = -1;
+        for (int i = 0; i < g_ncen; i++) {
+            if (g_cen[i].addr == g_probe[pi].vt) {
+                ci = i;
+                break;
+            }
+        }
+        if (ci < 0) {
+            for (int i = 0; i < g_ncen && ci < 0; i++) {
+                if (g_cen[i].name >= 0 &&
+                    re4_contains((const char *)g_names[g_cen[i].name].addr, g_probe[pi].name)) {
+                    ci = i;
+                }
+            }
+        }
+        if (ci < 0 || g_cen[ci].nrefs == 0) {
+            LOGF("\n   %s: no encontrada, o el juego no la usa desde el codigo\n", g_probe[pi].name);
+            continue;
+        }
+        re4_probe_one(g_probe[pi].name, g_cen[ci].refs[0]);
+        log_flush();
+    }
+}
+
 static void re4_write_static_report(void) {
     int named = 0;
     for (int i = 0; i < g_ncen; i++) {
@@ -592,6 +702,9 @@ static void re4_write_static_report(void) {
         }
         LOGF("\n");
     }
+
+    // v1.34: la sonda. Va al final para que el log siga teniendo arriba lo de siempre.
+    re4_probe_ctor_sites();
 }
 
 // ---------------------------------------------------------------- escaneo en vivo (ya jugando)
@@ -2276,6 +2389,14 @@ static void re4_hook_keep(void) {
 // tiempo en los menus). Cumplido el plazo, busca cada 8 s sin parar hasta encontrarlo.
 #define RE4_ASH_WAIT_SEC 20    // v1.33: en Mercenarios ya estas jugando a los 10 s
 #define RE4_ASH_SPEED 1100.0f
+// v1.34: LOS DOS GIROS. Van en radianes POR VUELTA, y una vuelta es cada 1/RE4_ASH_HZ
+// segundos: por eso un numero que parece pequeñisimo es un giro disparatado.
+//   - RE4_ASH_TURN: lo que gira por unidad de stick derecho y por vuelta. A tope:
+//     0,00022 x 127 x 120 = 3,35 rad/s, o sea ~192 grados por segundo.
+//   - RE4_ASH_TURN_MOVE: lo maximo que puede girar el cuerpo en una vuelta mientras anda,
+//     para irse colocando hacia donde camina sin cambiar de cara de golpe.
+#define RE4_ASH_TURN      0.00022f
+#define RE4_ASH_TURN_MOVE 0.09f
 #define RE4_ASH_DEAD  30
 #define RE4_ASH_MAXC     8
 #define RE4_ASH_HEAP_MIN 0x100000000ULL   // por debajo de eso es el eboot, no un objeto vivo
@@ -3681,12 +3802,28 @@ static void *re4_ashley_thread(void *arg) {
                         re4_set_field(g_ash_obj, (int)(g_ash_copy_off[ci] + (uintptr_t)g_ash_copy_str[ci]), bz);
                         g_ash_copy_writes++;
                     }
-                    re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(ang));
+                    // v1.34: EL GIRO AL ANDAR, SIN TIRONES. Antes el angulo se ponia de un
+                    // golpe en la direccion del stick; si el juego escribe su propio angulo en
+                    // esa misma vuelta, los dos se pelean y el muñeco gira de mas o vibra.
+                    // Ahora siempre se ACERCA el angulo que hay al que se pide, con un tope
+                    // por vuelta: no hay pelea posible.
+                    float cur = re4_bits_to_float(re4_field_bits(g_ash_obj, 0xb4));
+                    float dif = re4_wrapf(ang - cur);
+                    if (dif > RE4_ASH_TURN_MOVE) {
+                        dif = RE4_ASH_TURN_MOVE;
+                    } else if (dif < -RE4_ASH_TURN_MOVE) {
+                        dif = -RE4_ASH_TURN_MOVE;
+                    }
+                    re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(re4_wrapf(cur + dif)));
                     g_ash_writes++;
                 } else if (rx != 0) {
-                    // Stick derecho quieto arriba/abajo: girarla en el sitio.
+                    // Stick derecho: girarla en el sitio.
+                    // v1.34: ESTE ERA EL "GIRA HIPER RAPIDO". Se sumaba 0,0035 rad por vuelta
+                    // y las vueltas van a 120 por segundo: 0,0035 x 120 = 0,42 rad/s por unidad
+                    // de stick, o sea ~3000 grados por segundo con el stick a tope (ocho
+                    // vueltas completas cada segundo). Ahora son ~192 grados/s a tope.
                     float a = re4_bits_to_float(re4_field_bits(g_ash_obj, 0xb4));
-                    a += (float)rx * 0.0035f;
+                    a = re4_wrapf(a + (float)rx * RE4_ASH_TURN);
                     re4_set_field(g_ash_obj, 0xb4, re4_float_to_bits(a));
                     g_ash_have_want = 0;
                     g_ash_tgt_ok = 0;
