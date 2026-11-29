@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000137; // 1.37
+attr_public uint32_t g_pluginVersion = 0x00000139; // 1.39
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.37"
+#define RE4COOP_VER_STR "1.39"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -3747,6 +3747,7 @@ static int re4_ashley_valid(void) {
 
 static int g_spawn_done;      // ya se intento una vez (no se repite)
 static int g_combo_prev;      // el combo estaba pulsado en la comprobacion anterior
+static int g_combo2_prev;     // lo mismo para el combo de deshacer (v1.38)
 
 // v1.36: un personaje del juego vive en la memoria del juego, asi que su tabla de clase (su
 // primer campo) tiene que caer dentro del propio juego. Si no cae ahi, no es un personaje y no
@@ -3979,6 +3980,785 @@ static void re4_ptr_sites(uint64_t val, const char *label, int maxsites) {
     }
 }
 
+// ---- v1.38: EL CATALOGO DE MODELOS Y EL CAMBIO DE PIEL ----
+//
+// La 1.37 demostro, leyendo sin tocar nada, que +0x2ffd70 no fabrica a nadie: recorre una
+// tabla de 500 fichas de 424 bytes cada una (la clase 11cModInfoMgr). Cada ficha dice cuantas
+// PARTES tiene un modelo y lleva un puntero a sus datos. O sea: no es el creador de personajes,
+// es el CATALOGO DE MODELOS del juego (las "pieles"). Por eso la 1.35 y la 1.36 se cayeron: le
+// estabamos pidiendo un personaje nuevo a la lista de modelos.
+//
+// Y el propio juego dice cual lleva puesta cada personaje: en [obj+0x920]+0x48 hay un puntero a
+// una de esas fichas. Esta comprobado con el log de la 1.37: el hueco de Leon valia
+// 0x200fc0c00, que es exactamente la ficha numero 4 de la tabla (0x200fc0560 + 4*0x1a8).
+//
+// Asi que "ver a Krauser" no es crear un personaje (eso pide memoria del juego y su creador, y
+// ahi nos caemos): es cambiar la ficha del modelo. La 1.38 hace dos cosas:
+//
+//   1. Escribe el catalogo entero (numero, partes y el texto que lleva dentro cada ficha) para
+//      localizar la ficha de Krauser por su nombre. Solo lee.
+//   2. Si la encuentra, pone esa ficha en el hueco del modelo de Leon. Es UN numero escrito en
+//      un sitio donde ya habia un numero igual: no se llama a nada del juego, no se reserva
+//      memoria, no hay forma de caerse. Y antes de escribir se comprueba que el hueco de verdad
+//      tenia una ficha del catalogo (si no, no se toca).
+//
+// Si el modelo no cambia hasta cambiar de escena, tampoco pasa nada: el numero queda puesto y
+// al cargar la siguiente escena el juego monta a Krauser. Con el combo B se devuelve a Leon.
+#define RE4_BTN_R3        0x00000004u   // clic del stick derecho
+#define RE4_CAT_MAX       600
+#define RE4_MODELO_MGR    0x920ULL      // [obj+0x920] = la ficha viva del personaje
+#define RE4_MODELO_HUECO  0x48ULL       // [eso+0x48] = que modelo lleva puesto
+
+static uintptr_t g_modelo_krauser;      // ficha del modelo de Krauser (0 = no encontrada)
+static uintptr_t g_modelo_leon;         // la que llevaba Leon antes del cambio
+static uintptr_t g_cat_arr;             // donde empieza la tabla de fichas
+static uint32_t  g_cat_cnt;
+static uint32_t  g_cat_step;
+
+static int re4_letra(int c) {
+    return c >= 0x20 && c < 0x7f;
+}
+
+// Junta hasta 3 trozos de texto legible (4 letras seguidas o mas) que haya en [a, a+n).
+static void re4_texto_en(uintptr_t a, int n, char *out, int outsz) {
+    out[0] = 0;
+    if (n <= 0 || outsz < 16 || !re4_readable((uint64_t)a, (size_t)n)) {
+        return;
+    }
+    const unsigned char *p = (const unsigned char *)a;
+    int olen = 0;
+    int runs = 0;
+    for (int i = 0; i < n && runs < 3; ) {
+        if (!re4_letra(p[i])) {
+            i++;
+            continue;
+        }
+        int j = i;
+        while (j < n && re4_letra(p[j])) {
+            j++;
+        }
+        if (j - i >= 4) {
+            if (olen > 0 && olen < outsz - 4) {
+                out[olen++] = ' ';
+                out[olen++] = '|';
+                out[olen++] = ' ';
+            }
+            for (int k = i; k < j && olen < outsz - 1; k++) {
+                out[olen++] = (char)p[k];
+            }
+            out[olen] = 0;
+            runs++;
+        }
+        i = j;
+    }
+}
+
+// ¿Esta el trozo "ndl" dentro de "hay", sin mirar mayusculas?
+static int re4_contiene(const char *hay, const char *ndl) {
+    int hl = 0;
+    int nl = 0;
+    while (hay[hl]) {
+        hl++;
+    }
+    while (ndl[nl]) {
+        nl++;
+    }
+    if (nl == 0 || hl < nl) {
+        return 0;
+    }
+    for (int i = 0; i + nl <= hl; i++) {
+        int k = 0;
+        while (k < nl) {
+            char a = hay[i + k];
+            char b = ndl[k];
+            if (a >= 'A' && a <= 'Z') {
+                a = (char)(a - 'A' + 'a');
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = (char)(b - 'A' + 'a');
+            }
+            if (a != b) {
+                break;
+            }
+            k++;
+        }
+        if (k == nl) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// La ficha del modelo que lleva puesto ese objeto (0 si no se puede leer).
+static uintptr_t re4_ficha_de(uintptr_t obj) {
+    uint64_t mm = 0;
+    uint64_t ficha = 0;
+    if (obj == 0) {
+        return 0;
+    }
+    if (!re4_qword(obj + (uintptr_t)RE4_MODELO_MGR, &mm) || mm == 0) {
+        return 0;
+    }
+    if (!re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &ficha)) {
+        return 0;
+    }
+    return (uintptr_t)ficha;
+}
+
+// ¿Ese numero es una de las fichas del catalogo? (para no escribir en un sitio que no toca)
+static int re4_es_ficha(uint64_t v) {
+    uint64_t d;
+    if (g_cat_arr == 0 || g_cat_step == 0 || v < (uint64_t)g_cat_arr) {
+        return 0;
+    }
+    d = v - (uint64_t)g_cat_arr;
+    if ((d % (uint64_t)g_cat_step) != 0) {
+        return 0;
+    }
+    return ((d / (uint64_t)g_cat_step) < (uint64_t)g_cat_cnt) ? 1 : 0;
+}
+
+// Escribe el catalogo (solo lee) y devuelve la ficha de Krauser si la reconoce por el texto.
+static uintptr_t re4_catalogo(uintptr_t leon) {
+    uintptr_t reg = re4_lea_target(g_base + RE4_REG_LEA);
+    uint64_t arrv = 0;
+    uint32_t cnt = 0;
+    uint32_t step = 0;
+    uintptr_t ficha_leon = re4_ficha_de(leon);
+    uintptr_t encontrada = 0;
+
+    LOGF("\n== CATALOGO DE MODELOS v1.38: las fichas del juego (solo lectura) ==\n");
+    LOGF("   la ficha que lleva Leon ahora mismo: 0x%llx\n", (unsigned long long)ficha_leon);
+    if (reg == 0 || !re4_qword(reg + 8, &arrv) || arrv == 0) {
+        LOGF("   no pude llegar a la tabla de fichas; aqui me quedo\n");
+        log_flush();
+        return 0;
+    }
+    cnt = re4_dword(reg + 0x10);
+    step = re4_dword(reg + 0x14);
+    if (cnt == 0 || cnt > 2000 || step < 0x20 || step > 0x1000) {
+        LOGF("   la tabla no cuadra (%u fichas de %u bytes); aqui me quedo\n", cnt, step);
+        log_flush();
+        return 0;
+    }
+    g_cat_arr = (uintptr_t)arrv;
+    g_cat_cnt = cnt;
+    g_cat_step = step;
+    LOGF("   %u fichas de %u bytes, desde 0x%llx\n", cnt, step,
+         (unsigned long long)(g_cat_arr - g_base));
+    LOGF("   cada linea: numero | partes | texto que hay dentro\n");
+    log_flush();
+    for (uint32_t i = 0; i < cnt && i < RE4_CAT_MAX; i++) {
+        uintptr_t e = g_cat_arr + (uintptr_t)((uint64_t)i * (uint64_t)step);
+        uint64_t partes = 0;
+        uint64_t datos = 0;
+        char t1[96];
+        char t2[96];
+        char todo[224];
+        if (!re4_readable((uint64_t)e, 0x20)) {
+            LOGF("   [%03u] no se puede leer; paro el catalogo\n", i);
+            break;
+        }
+        re4_qword(e + 8, &partes);
+        re4_qword(e + 0x18, &datos);
+        t1[0] = 0;
+        t2[0] = 0;
+        if (datos != 0) {
+            re4_texto_en((uintptr_t)datos, 0x80, t1, (int)sizeof t1);
+        }
+        re4_texto_en(e + 0x20, 0x60, t2, (int)sizeof t2);
+        LOGF("   [%03u] partes=%02llu", i, (unsigned long long)(partes & 0xffULL));
+        if (e == ficha_leon) {
+            LOGF("  <- LA DE LEON");
+        }
+        if (t1[0]) {
+            LOGF("  \"%s\"", t1);
+        }
+        if (t2[0]) {
+            LOGF("  [ficha: %s]", t2);
+        }
+        LOGF("\n");
+        if ((i % 40) == 39) {
+            log_flush();
+        }
+        if (encontrada == 0 && (t1[0] || t2[0])) {
+            snprintf(todo, sizeof todo, "%s %s", t1, t2);
+            if (re4_contiene(todo, "klaus") || re4_contiene(todo, "kraus")) {
+                encontrada = e;
+                LOGF("   ^^^ esa es la de KRAUSER\n");
+            }
+        }
+    }
+    LOGF("\n   fin del catalogo: %u fichas vistas\n", (cnt < RE4_CAT_MAX) ? cnt : RE4_CAT_MAX);
+    if (encontrada == 0) {
+        LOGF("   ninguna ficha tiene \"Klaus\" ni \"Kraus\" en el texto.\n");
+        LOGF("   (si todas salen sin texto, el nombre no esta ahi: hay que fijarse en la ficha\n");
+        LOGF("    de Leon, marcada arriba, y probar las de al lado)\n");
+    }
+    log_flush();
+    return encontrada;
+}
+
+// Pone una ficha en el hueco del modelo de ese objeto. No llama a nada del juego.
+static int re4_modelo_poner(uintptr_t obj, uintptr_t ficha) {
+    uint64_t mm = 0;
+    uint64_t ahora = 0;
+    if (obj == 0) {
+        LOGF("   no se donde esta Leon: no le cambio el modelo\n");
+        return 0;
+    }
+    if (!re4_qword(obj + (uintptr_t)RE4_MODELO_MGR, &mm) || mm == 0) {
+        LOGF("   Leon no tiene ficha viva en +0x920; no toco nada\n");
+        return 0;
+    }
+    if (!re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &ahora)) {
+        LOGF("   no puedo leer el hueco del modelo; no toco nada\n");
+        return 0;
+    }
+    LOGF("   el hueco del modelo de Leon vale 0x%llx", (unsigned long long)ahora);
+    if (!re4_es_ficha(ahora)) {
+        LOGF("  <- NO es una ficha del catalogo: aqui no esta el modelo, no toco nada\n");
+        return 0;
+    }
+    LOGF("  (si es una ficha del catalogo)\n");
+    if (g_modelo_leon == 0) {
+        g_modelo_leon = (uintptr_t)ahora;
+    }
+    *(volatile uint64_t *)((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO) = (uint64_t)ficha;
+    return 1;
+}
+
+// Devuelve a Leon el modelo que tenia (combo de deshacer).
+static void re4_klauser_quitar(void) {
+    uintptr_t leon = re4_leon_known();
+    uint64_t mm = 0;
+    if (g_modelo_leon == 0) {
+        LOGF("   no hay ningun cambio que deshacer\n");
+        log_flush();
+        notify_step(7, "nada que deshacer: Leon sigue con su modelo");
+        return;
+    }
+    if (leon == 0 || !re4_qword(leon + (uintptr_t)RE4_MODELO_MGR, &mm) || mm == 0) {
+        LOGF("   no encuentro a Leon para devolverle el modelo\n");
+        log_flush();
+        return;
+    }
+    if (!re4_readable((uint64_t)((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO), 8)) {
+        LOGF("   no puedo escribir en el hueco del modelo\n");
+        log_flush();
+        return;
+    }
+    *(volatile uint64_t *)((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO) = (uint64_t)g_modelo_leon;
+    LOGF("   devuelto: el hueco de Leon vuelve a 0x%llx\n", (unsigned long long)g_modelo_leon);
+    log_flush();
+    notify_step(7, "Leon tiene otra vez su modelo");
+}
+
+// ==============================================================================
+// v1.39: LAS DOS SONDAS
+//
+// El mod coop de PC (RE4 Coop - Mercenaries Edition) se compilo con sus mensajes de
+// registro dentro, y leyendolos se ve como lo hace. Dos cosas de las que dice:
+//
+//   1) El personaje del jugador NO se elige creando una clase: el juego guarda un NUMERO
+//      (0 Leon, 1 Ashley, 2 Ada, 3 HUNK, 4 Krauser, 5 Wesker) y lo aplica al cargar la sala.
+//   2) El cuerpo del companero nace en la LISTA DE ENTIDADES (cManager<cEm>::create), y
+//      despues se le dice que personaje y que traje lleva.
+//
+// Esta version busca las dos cosas en NUESTRO juego. En la primera pulsacion solo LEE (log);
+// en la segunda, si encontro un candidato claro, escribe el numero del tipo de jugador.
+// ==============================================================================
+
+// ---- SONDA A: el tipo de jugador ----
+//
+// No se sabe donde esta ese numero en la version de PS4, asi que se busca por el codigo: el
+// reparto "segun el tipo, este personaje" es la unica funcion que tiene que cargar la tabla de
+// clase de Krauser Y la de Leon cerca la una de la otra. Alrededor de ese reparto se leen los
+// datos que toca; si alguno vale entre 0 y 8 y es el unico, ese es el tipo de jugador.
+#define RE4_VT_LEON_DIR    0x000d28500ULL   // tabla de clase de Leon (medida en la v1.05)
+#define RE4_VT_KRAUSER_DIR 0x000d28410ULL   // tabla de clase de cPlKlauser (v1.37)
+#define RE4_TIPO_SITIOS    16
+#define RE4_TIPO_VENTANA   0x600
+#define RE4_TIPO_CAND      8
+
+static uintptr_t g_tipo_addr;      // donde vive el tipo de jugador (0 = no encontrado)
+static uint32_t  g_tipo_valor;     // lo que valia antes de tocarlo
+static int       g_tipo_conf;      // hay UN candidato claro
+static int       g_tipo_puesto;    // ya se escribio el 4
+static int       g_sonda_done;     // la primera pulsacion ya se hizo
+
+// ¿La instruccion que empieza en "a" carga esa direccion? (lea reg,[rip+x], mov reg,[rip+x]
+// o mov reg,dir64). Solo mira; la ventana de lectura la garantiza quien llama.
+static int re4_carga_dato(uintptr_t a, uintptr_t target) {
+    const unsigned char *b = (const unsigned char *)a;
+    if ((b[0] == 0x48 || b[0] == 0x4C) && (b[1] == 0x8D || b[1] == 0x8B) &&
+        (b[2] & 0xC7) == 0x05) {
+        uintptr_t t = (uintptr_t)((int64_t)a + 7 + (int64_t)re4_rd32(b + 3));
+        return t == target;
+    }
+    if (b[0] == 0x48 && b[1] >= 0xB8 && b[1] <= 0xBF) {
+        return (uintptr_t)re4_rd64(b + 2) == target;
+    }
+    return 0;
+}
+
+// La direccion de datos que carga esa instruccion (0 si no carga ninguna).
+static uintptr_t re4_dato_de(uintptr_t a) {
+    const unsigned char *b = (const unsigned char *)a;
+    if ((b[0] == 0x48 || b[0] == 0x4C) && (b[1] == 0x8D || b[1] == 0x8B) &&
+        (b[2] & 0xC7) == 0x05) {
+        return (uintptr_t)((int64_t)a + 7 + (int64_t)re4_rd32(b + 3));
+    }
+    if (b[0] == 0x48 && b[1] >= 0xB8 && b[1] <= 0xBF) {
+        return (uintptr_t)re4_rd64(b + 2);
+    }
+    return 0;
+}
+
+// ¿Hay una lista de tablas de clase (una "tabla de personajes") con Leon y Krauser juntos?
+// Si existe, el orden de esa lista ES el orden de los tipos de jugador. Solo lee.
+static void re4_tabla_personajes(void) {
+    uintptr_t vleon = g_base + (uintptr_t)RE4_VT_LEON_DIR;
+    uintptr_t vkra = g_base + (uintptr_t)RE4_VT_KRAUSER_DIR;
+    int vistos = 0;
+
+    LOGF("\n   -- ¿hay una tabla de personajes (Leon y Krauser en la misma lista)? --\n");
+    for (int s = 0; s < g_nseg && vistos < 3; s++) {
+        Seg *sg = &g_seg[s];
+        if (sg->p == NULL || sg->n < 64 || (sg->prot & 4)) {
+            continue;   // solo datos (nada ejecutable)
+        }
+        uintptr_t lo = (uintptr_t)sg->p;
+        uintptr_t hi = lo + sg->n;
+        for (uintptr_t a = lo; a + 64 <= hi && vistos < 3; a += 8) {
+            if (re4_rd64((const unsigned char *)a) != (uint64_t)vleon) {
+                continue;
+            }
+            int cerca = 0;
+            long su = 0;
+            for (long k = -1; k <= 1 && cerca == 0; k += 2) {
+                for (long j = 1; j <= 8; j++) {
+                    uintptr_t x = a + (uintptr_t)(k * j * 8);
+                    if (x < lo || x + 8 > hi || !re4_readable((uint64_t)x, 8)) {
+                        break;
+                    }
+                    if (re4_rd64((const unsigned char *)x) == (uint64_t)vkra) {
+                        cerca = 1;
+                        su = k * j;
+                        break;
+                    }
+                }
+            }
+            if (!cerca) {
+                continue;
+            }
+            vistos++;
+            LOGF("      encontrada en +0x%llx: Krauser esta %ld palabra(s) %s de Leon\n",
+                 (unsigned long long)(a - g_base), su < 0 ? -su : su, su < 0 ? "antes" : "despues");
+            re4_hex_dump(a - (uintptr_t)((su < 0 ? -su : 8) * 8), 0x80, "la lista alrededor");
+            log_flush();
+        }
+    }
+    if (vistos == 0) {
+        LOGF("      (no: el juego no guarda las dos tablas juntas; el reparto esta en el codigo)\n");
+    }
+}
+
+// Busca el tipo de jugador. NO ESCRIBE NADA: solo lee y apunta.
+static void re4_tipo_buscar(void) {
+    uintptr_t vleon = g_base + (uintptr_t)RE4_VT_LEON_DIR;
+    uintptr_t vkra = g_base + (uintptr_t)RE4_VT_KRAUSER_DIR;
+    uintptr_t sitios[RE4_TIPO_SITIOS];
+    int nsit = 0;
+
+    LOGF("\n-- SONDA A: el tipo de jugador (solo lectura) --\n");
+    LOGF("   sitios del codigo que cargan la tabla de Krauser (0x%llx):\n",
+         (unsigned long long)RE4_VT_KRAUSER_DIR);
+    for (uintptr_t a = g_code_lo; a + 10 < g_code_hi && nsit < RE4_TIPO_SITIOS; a++) {
+        if (!re4_carga_dato(a, vkra)) {
+            continue;
+        }
+        sitios[nsit++] = a;
+        LOGF("      +0x%llx\n", (unsigned long long)(a - g_base));
+    }
+    if (nsit == 0) {
+        LOGF("   ninguno: en esta version el reparto por tipo no esta en el codigo. Paro aqui.\n");
+        log_flush();
+        return;
+    }
+    log_flush();
+
+    for (int i = 0; i < nsit; i++) {
+        uintptr_t lo = (sitios[i] > g_code_lo + RE4_TIPO_VENTANA)
+                           ? sitios[i] - RE4_TIPO_VENTANA : g_code_lo;
+        uintptr_t hi = (sitios[i] + RE4_TIPO_VENTANA < g_code_hi)
+                           ? sitios[i] + RE4_TIPO_VENTANA : g_code_hi;
+        int leon_cerca = 0;
+        for (uintptr_t a = lo; a + 10 < hi; a++) {
+            if (re4_carga_dato(a, vleon)) {
+                leon_cerca = 1;
+                break;
+            }
+        }
+        LOGF("\n   sitio +0x%llx: %s\n", (unsigned long long)(sitios[i] - g_base),
+             leon_cerca ? "carga TAMBIEN la tabla de Leon  <- este es el reparto por tipo"
+                        : "solo carga la de Krauser");
+        if (!leon_cerca) {
+            continue;
+        }
+        re4_dump_window(lo, hi, sitios[i]);
+        log_flush();
+
+        // Los datos que carga ese trozo de codigo y que son numeros pequenos: uno de ellos es
+        // el tipo de jugador (Leon = 0).
+        {
+            uintptr_t cand[RE4_TIPO_CAND];
+            uint32_t candv[RE4_TIPO_CAND];
+            int nc = 0;
+            for (uintptr_t a = lo; a + 10 < hi; a++) {
+                uintptr_t d = re4_dato_de(a);
+                if (d == 0 || d == vleon || d == vkra) {
+                    continue;
+                }
+                if (re4_in_code(d) || !re4_in_module(d)) {
+                    continue;
+                }
+                if (!re4_readable((uint64_t)d, 4)) {
+                    continue;
+                }
+                uint32_t v = re4_dword(d);
+                if (v > 8u) {
+                    continue;
+                }
+                int dup = 0;
+                for (int k = 0; k < nc; k++) {
+                    if (cand[k] == d) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (dup || nc >= RE4_TIPO_CAND) {
+                    continue;
+                }
+                cand[nc] = d;
+                candv[nc] = v;
+                nc++;
+                LOGF("      dato +0x%llx = %u  (lo carga +0x%llx)\n",
+                     (unsigned long long)(d - g_base), v,
+                     (unsigned long long)(a - g_base));
+            }
+            if (nc == 1 && !g_tipo_conf) {
+                g_tipo_addr = cand[0];
+                g_tipo_valor = candv[0];
+                g_tipo_conf = 1;
+                LOGF("      -> CANDIDATO UNICO: el tipo de jugador esta en +0x%llx y vale %u\n",
+                     (unsigned long long)(g_tipo_addr - g_base), g_tipo_valor);
+            } else if (nc > 1) {
+                LOGF("      -> %d numeros pequenos: no elijo a ciegas. Se quedan en el log.\n", nc);
+            } else {
+                LOGF("      -> ningun numero pequeno en esa ventana\n");
+            }
+        }
+        log_flush();
+    }
+    re4_tabla_personajes();
+    LOGF("\n   resumen sonda A: %s\n",
+         g_tipo_conf ? "candidato encontrado (pulsa L1+R1+L3 otra vez para ponerlo a 4)"
+                     : "sin candidato claro; no se toca nada");
+    log_flush();
+}
+
+// Pone el tipo de jugador a 4 (Krauser). Solo si la sonda dio UN candidato claro.
+static void re4_tipo_poner(void) {
+    uint32_t ahora;
+    if (!g_tipo_conf || g_tipo_addr == 0) {
+        LOGF("   no hay candidato claro: no escribo nada\n");
+        log_flush();
+        notify_step(8, "sonda sin candidato claro: no toco el tipo de jugador");
+        return;
+    }
+    if (g_tipo_puesto) {
+        LOGF("   el tipo de jugador ya estaba puesto a 4\n");
+        log_flush();
+        return;
+    }
+    if (!re4_readable((uint64_t)g_tipo_addr, 8)) {
+        LOGF("   el sitio del tipo de jugador ya no se puede leer: no escribo nada\n");
+        log_flush();
+        return;
+    }
+    ahora = re4_dword(g_tipo_addr);
+    if (ahora > 8u) {
+        LOGF("   +0x%llx ahora vale %u: ya no parece el tipo de jugador, no escribo\n",
+             (unsigned long long)(g_tipo_addr - g_base), ahora);
+        log_flush();
+        return;
+    }
+    g_tipo_valor = ahora;
+    *(volatile uint32_t *)(void *)g_tipo_addr = 4u;
+    g_tipo_puesto = 1;
+    LOGF("   PUESTO: +0x%llx pasa de %u a 4 (Krauser)\n",
+         (unsigned long long)(g_tipo_addr - g_base), g_tipo_valor);
+    LOGF("   el juego lo aplica al cargar la sala: pasa por una puerta, o guarda y carga.\n");
+    LOGF("   para deshacerlo: L1+R1+R3.\n");
+    log_flush();
+    notify_step(8, "tipo de jugador = KRAUSER: cruza una puerta");
+}
+
+// Devuelve el tipo de jugador a lo que valia (combo de deshacer).
+static void re4_tipo_quitar(void) {
+    if (!g_tipo_puesto || g_tipo_addr == 0) {
+        return;
+    }
+    if (!re4_readable((uint64_t)g_tipo_addr, 8)) {
+        LOGF("   no puedo devolver el tipo de jugador: esa memoria ya no esta\n");
+        log_flush();
+        return;
+    }
+    *(volatile uint32_t *)(void *)g_tipo_addr = g_tipo_valor;
+    g_tipo_puesto = 0;
+    LOGF("   tipo de jugador devuelto a %u en +0x%llx\n", g_tipo_valor,
+         (unsigned long long)(g_tipo_addr - g_base));
+    log_flush();
+}
+
+// ---- SONDA B: el carné de cada bicho (el pool de entidades) ----
+//
+// En el mod de PC el cuerpo del companero nace en la lista de entidades y luego se le dice
+// "personaje N, traje M". Aqui se recorren los muñecos vivos de la escena y se vuelca, de cada
+// uno, su clase, su sitio y los numeros pequeños que lleva dentro (que es donde tienen que
+// estar el personaje y el traje). Los que llevan un modelo del catalogo dicen cual.
+#define RE4_POOL_MAX   24
+#define RE4_POOL_BYTES 0x400
+#define RE4_POOL_NUMS  48
+#define RE4_POOL_PTRS  400000L
+
+static uintptr_t g_pool_obj[RE4_POOL_MAX];
+static uintptr_t g_pool_vt[RE4_POOL_MAX];
+static uintptr_t g_pool_ord[RE4_POOL_MAX];   // indices, ordenados por cercania a Leon
+static float     g_pool_dis[RE4_POOL_MAX];
+static int       g_pool_n;
+
+// Solo lee el catalogo de modelos (lo mismo que re4_catalogo, pero sin volcarlo).
+static int re4_catalogo_prep(void) {
+    uintptr_t reg = re4_lea_target(g_base + RE4_REG_LEA);
+    uint64_t arrv = 0;
+    uint32_t cnt = 0;
+    uint32_t step = 0;
+    if (reg == 0 || !re4_qword(reg + 8, &arrv) || arrv == 0) {
+        return 0;
+    }
+    cnt = re4_dword(reg + 0x10);
+    step = re4_dword(reg + 0x14);
+    if (cnt == 0 || cnt > 2000 || step < 0x20 || step > 0x1000) {
+        return 0;
+    }
+    g_cat_arr = (uintptr_t)arrv;
+    g_cat_cnt = cnt;
+    g_cat_step = step;
+    return 1;
+}
+
+// ¿Esa clase entra en el pool? Muñecos, personajes y subs (no gestores ni armas).
+static int re4_pool_clase(const char *nm) {
+    return re4_contiene(nm, "cEm") || re4_contiene(nm, "cPl") ||
+           re4_contiene(nm, "cSub") || re4_contiene(nm, "Ganado") ||
+           re4_contiene(nm, "Krauser");
+}
+
+static int re4_pool_add(uintptr_t obj, uintptr_t vt) {
+    for (int i = 0; i < g_pool_n; i++) {
+        if (g_pool_obj[i] == obj) {
+            return 0;
+        }
+    }
+    if (g_pool_n >= RE4_POOL_MAX) {
+        return 0;
+    }
+    g_pool_obj[g_pool_n] = obj;
+    g_pool_vt[g_pool_n] = vt;
+    g_pool_n++;
+    return 1;
+}
+
+// Recorre la memoria de trabajo del juego y apunta los muñecos vivos (los mismos punteros que
+// usa el buscador de Ashley: un objeto del juego se reconoce por su primera palabra).
+static void re4_pool_recolectar(uintptr_t leon) {
+    long probados = 0;
+    g_pool_n = 0;
+    if (leon != 0 && re4_ash_ok(leon, 0x48)) {
+        re4_pool_add(leon, (uintptr_t)*(volatile uint64_t *)leon);   // Leon siempre el primero
+    }
+    for (int s = 0; s < g_nseg && g_pool_n < RE4_POOL_MAX; s++) {
+        Seg *sg = &g_seg[s];
+        if (sg->p == NULL || sg->n < 8 || !(sg->prot & 2) || (sg->prot & 4)) {
+            continue;
+        }
+        const unsigned char *b = sg->p;
+        size_t n = sg->n;
+        for (size_t off = 0; off + 8 <= n && g_pool_n < RE4_POOL_MAX; off += 8) {
+            uint64_t v = re4_rd64(b + off);
+            if ((v & 7) != 0 || v < 0x100000000ULL || v >= 0x0000080000000000ULL) {
+                continue;
+            }
+            if (re4_in_module(v)) {
+                continue;
+            }
+            if (((uintptr_t)v & 0xfff) > 0xff8) {
+                continue;
+            }
+            if (probados >= RE4_POOL_PTRS) {
+                break;
+            }
+            probados++;
+            if (!re4_ash_ok((uintptr_t)v, 0x48)) {
+                continue;
+            }
+            uint64_t q = *(volatile uint64_t *)(uintptr_t)v;
+            if (q < (uint64_t)g_base || q >= (uint64_t)g_base + 0x00a00000ULL) {
+                continue;
+            }
+            int ci = re4_find_cen(q);
+            if (ci < 0) {
+                continue;
+            }
+            if (g_cen[ci].name >= 0) {
+                if (!re4_pool_clase(re4_cen_name(ci))) {
+                    continue;
+                }
+            } else if (g_cen[ci].nf != 23) {
+                continue;   // sin nombre solo interesa el jugador (23 funciones, como Leon)
+            }
+            if (!re4_ash_obj_ok((uintptr_t)v, (uintptr_t)q, NULL, NULL)) {
+                continue;
+            }
+            re4_pool_add((uintptr_t)v, (uintptr_t)q);
+        }
+    }
+    LOGF("\n   pool: %d muñeco(s) vivos de %ld punteros mirados\n", g_pool_n, probados);
+}
+
+static void re4_pool_volcar(uintptr_t leon) {
+    float lx = 0.0f;
+    float lz = 0.0f;
+    int have_leon = re4_leon_pos(&lx, &lz);
+    uint32_t leon_bits[RE4_POOL_BYTES / 4];
+    int leon_map = 0;
+
+    if (leon != 0 && re4_ash_ok(leon, RE4_POOL_BYTES)) {
+        for (int off = 0; off < RE4_POOL_BYTES; off += 4) {
+            leon_bits[off / 4] = re4_field_bits(leon, off);
+        }
+        leon_map = 1;
+    }
+    re4_pool_recolectar(leon);
+    LOGF("   Leon en x=%.0f z=%.0f\n", lx, lz);
+
+    // Ordenar por cercania (el primero, Leon).
+    for (int i = 0; i < g_pool_n; i++) {
+        float x = re4_bits_to_float(re4_field_bits(g_pool_obj[i], 0x24));
+        float z = re4_bits_to_float(re4_field_bits(g_pool_obj[i], 0x44));
+        g_pool_dis[i] = (have_leon ? re4_distf(x - lx, z - lz) : 0.0f);
+        if (g_pool_obj[i] == leon) {
+            g_pool_dis[i] = -1.0f;
+        }
+        g_pool_ord[i] = (uintptr_t)i;
+    }
+    for (int i = 0; i < g_pool_n; i++) {
+        for (int k = i + 1; k < g_pool_n; k++) {
+            if (g_pool_dis[g_pool_ord[k]] < g_pool_dis[g_pool_ord[i]]) {
+                uintptr_t t = g_pool_ord[i];
+                g_pool_ord[i] = g_pool_ord[k];
+                g_pool_ord[k] = t;
+            }
+        }
+    }
+
+    for (int k = 0; k < g_pool_n; k++) {
+        int i = (int)g_pool_ord[k];
+        uintptr_t o = g_pool_obj[i];
+        uintptr_t vt = g_pool_vt[i];
+        int ci = re4_find_cen(vt);
+        const char *nm = (ci >= 0 && g_cen[ci].name >= 0) ? re4_cen_name(ci) : "(sin nombre)";
+        float x = re4_bits_to_float(re4_field_bits(o, 0x24));
+        float y = re4_bits_to_float(re4_field_bits(o, 0x28));
+        float z = re4_bits_to_float(re4_field_bits(o, 0x44));
+        uintptr_t f = re4_ficha_de(o);
+        int fichai = -1;
+        int nums = 0;
+        char texto[120];
+
+        if (f != 0 && re4_es_ficha((uint64_t)f) && g_cat_step != 0) {
+            fichai = (int)((f - g_cat_arr) / (uintptr_t)g_cat_step);
+        }
+        texto[0] = 0;
+        if (fichai >= 0) {
+            uintptr_t e = g_cat_arr + (uintptr_t)((uint64_t)fichai * (uint64_t)g_cat_step);
+            uint64_t datos = 0;
+            if (re4_qword(e + 0x18, &datos) && datos != 0) {
+                re4_texto_en((uintptr_t)datos, 0x60, texto, (int)sizeof texto);
+            }
+            if (texto[0] == 0) {
+                re4_texto_en(e, 0x60, texto, (int)sizeof texto);
+            }
+        }
+        LOGF("\n   [%02d] %s  obj=0x%llx  vt=0x%llx\n", k, nm, (unsigned long long)o,
+             (unsigned long long)(vt - g_base));
+        LOGF("        x=%.0f y=%.0f z=%.0f  d_leon=%.0f  ficha=%d", x, y, z,
+             g_pool_dis[i] < 0.0f ? 0.0f : g_pool_dis[i], fichai);
+        if (texto[0]) {
+            LOGF("  \"%s\"", texto);
+        }
+        LOGF("\n");
+        if (!re4_ash_ok(o, RE4_POOL_BYTES)) {
+            LOGF("        (no se puede leer su memoria)\n");
+            continue;
+        }
+        LOGF("        numeros <=0x40 (campo=valor; * = distinto de Leon):");
+        for (int off = 0; off < RE4_POOL_BYTES; off += 4) {
+            uint32_t v = re4_field_bits(o, off);
+            if (v > 0x40u) {
+                continue;
+            }
+            nums++;
+            if (nums > RE4_POOL_NUMS) {
+                continue;
+            }
+            LOGF(" +%x=%u%s", off, v,
+                 (leon_map && leon_bits[off / 4] != v) ? "*" : "");
+        }
+        LOGF("   (%d en total)\n", nums);
+        if (k < 6) {
+            re4_hex_dump(o, 0x90, "los primeros 0x90 bytes");
+        }
+        log_flush();
+    }
+    LOGF("\n   fin del pool. Lo que se busca: un campo pequeno que en Leon valga 0 y en los\n");
+    LOGF("   enemigos otra cosa (el personaje) y otro al lado (el traje).\n");
+    log_flush();
+}
+
+static void re4_sonda_39(void) {
+    uintptr_t leon;
+    LOGF("\n== SONDA v1.39: el tipo de jugador y el carnet de cada bicho ==\n");
+    LOGF("   En esta pulsacion NO se escribe nada: solo se lee y se apunta.\n");
+    log_flush();
+    leon = re4_leon_known();
+    LOGF("   Leon: obj=0x%llx\n", (unsigned long long)leon);
+    if (!re4_catalogo_prep()) {
+        LOGF("   no pude leer el catalogo de modelos: las fichas saldran sin nombre\n");
+    }
+    log_flush();
+    re4_tipo_buscar();
+    re4_pool_volcar(leon);
+    if (g_tipo_conf) {
+        notify_step(8, "sonda hecha: candidato al tipo de jugador (mira el log)");
+    } else {
+        notify_step(8, "sonda hecha: el pool esta en el log");
+    }
+    log_flush();
+}
+
 static uintptr_t re4_spawn_klauser(void) {
     uintptr_t leon;
     if (g_spawn_done) {
@@ -3986,18 +4766,33 @@ static uintptr_t re4_spawn_klauser(void) {
     }
     g_spawn_done = 1;
     leon = re4_leon_known();
-    LOGF("\n== LABORATORIO v1.37: el mapa de la clase (SOLO LECTURA) ==\n");
-    LOGF("   aqui NO se llama a nada del juego: se lee y se escribe el log. No puede caerse.\n");
-    LOGF("   Leon de referencia: obj=0x%llx\n", (unsigned long long)leon);
+    LOGF("\n== LABORATORIO v1.39: la ficha de Krauser para Leon (combo R3) ==\n");
+    LOGF("   aqui no se llama a NADA del juego. Solo se lee y se escribe el log; despues,\n");
+    LOGF("   si la ficha aparece, se cambia un numero en la ficha del personaje.\n");
+    LOGF("   Leon: obj=0x%llx\n", (unsigned long long)leon);
     log_flush();
     re4_registry_report(leon);
-    LOGF("\n   donde tiene el juego apuntado el creador de cPlKlauser:\n");
-    re4_ptr_sites((uint64_t)g_base + RE4_KLAUSER_THUNK, "el creador (+0x371920)", RE4_MAP_SITES);
-    LOGF("\n   y donde tiene apuntada su tabla de clase:\n");
-    re4_ptr_sites((uint64_t)g_base + RE4_KLAUSER_VTABLE, "la tabla de cPlKlauser", RE4_MAP_SITES);
-    LOGF("\n   fin del mapa. Nada tocado: el juego sigue entero.\n");
+    g_modelo_krauser = re4_catalogo(leon);
+    if (g_modelo_krauser == 0) {
+        LOGF("\n   sin ficha de Krauser no cambio nada. El juego sigue entero.\n");
+        log_flush();
+        notify_step(7, "catalogo escrito; no encontre la ficha de Krauser");
+        return 0;
+    }
+    LOGF("\n   ficha de Krauser = 0x%llx. Se la pongo a Leon...\n",
+         (unsigned long long)g_modelo_krauser);
     log_flush();
-    notify_step(7, "mapa de clases escrito en el log (nada tocado)");
+    if (!re4_modelo_poner(leon, g_modelo_krauser)) {
+        LOGF("   no era seguro: nada tocado.\n");
+        log_flush();
+        notify_step(7, "catalogo escrito; el hueco de Leon no era el modelo");
+        return 0;
+    }
+    LOGF("   hecho: Leon lleva la ficha de Krauser (0x%llx)\n",
+         (unsigned long long)g_modelo_krauser);
+    LOGF("   si sale raro o no cambia, se deshace con L1+R1+clic derecho (R3).\n");
+    log_flush();
+    notify_step(7, "modelo de KRAUSER puesto en Leon (L1+R1+R3 lo quita)");
     return 0;
 }
 
@@ -4100,35 +4895,41 @@ static void *re4_ashley_thread(void *arg) {
         // v1.35: EL LABORATORIO. Combo en el MANDO 2: L1 + R1 + L3 (clic del stick izquierdo).
         // Solo se mira mientras el mando 2 no lleva a nadie, o sea en el prologo. Al pulsarlo se
         // le pide al juego un Krauser nuevo y, si sale, el mando 2 pasa a llevarlo.
-        if (!g_ash_on && !g_spawn_done && g_pad_read != NULL && g_hook_handle >= 0 &&
-            (i % 4) == 0) {
+        if (!g_ash_on && g_pad_read != NULL && g_hook_handle >= 0 && (i % 4) == 0) {
             unsigned char pb[RE4_PAD_BYTES];
             if (g_pad_read(g_hook_handle, pb) == 0) {
                 uint32_t b = re4_rd32(pb + RE4_PAD_BTN);
                 int combo = ((b & RE4_BTN_L1) && (b & RE4_BTN_R1) && (b & RE4_BTN_L3)) ? 1 : 0;
+                int combo2 = ((b & RE4_BTN_L1) && (b & RE4_BTN_R1) && (b & RE4_BTN_R3)) ? 1 : 0;
                 if (combo && !g_combo_prev) {
                     g_combo_prev = 1;
-                    LOGF("\n   laboratorio: combo L1+R1+L3 (botones 0x%08x)\n", (unsigned int)b);
+                    LOGF("\n   combo L1+R1+L3 (botones 0x%08x)\n", (unsigned int)b);
                     log_flush();
-                    uintptr_t o = re4_spawn_klauser();
-                    if (o != 0) {
-                        uint64_t vt = re4_rd64((const unsigned char *)o);
-                        g_ash_obj = o;
-                        g_ash_vt = (uintptr_t)vt;
-                        g_ash_on = 1;
-                        g_ash_have_want = 0;
-                        g_ash_tgt_ok = 0;
-                        g_ash_pushing = 0;
-                        g_ash_push_ticks = 0;
-                        g_ash_push_fails = 0;
-                        g_ash_map_ok = 0;
-                        LOGF("   laboratorio: Krauser nuevo adoptado (obj=0x%llx, clase 0x%llx)\n",
-                             (unsigned long long)o, (unsigned long long)vt);
-                        log_flush();
-                        notify_step(7, "KRAUSER CREADO: prueba a moverlo con el mando 2");
+                    if (!g_sonda_done) {
+                        // v1.39: primera pulsacion = solo mirar (tipo de jugador y pool).
+                        g_sonda_done = 1;
+                        re4_sonda_39();
+                    } else {
+                        // Segunda pulsacion = poner el tipo de jugador, si hay candidato.
+                        re4_tipo_poner();
                     }
                 } else if (!combo) {
                     g_combo_prev = 0;
+                }
+                // v1.39: el combo de deshacer. Devuelve el tipo de jugador a su valor y a Leon
+                // su modelo (si alguna vez se le cambio).
+                if (combo2 && !g_combo2_prev) {
+                    g_combo2_prev = 1;
+                    LOGF("\n   combo L1+R1+R3 (botones 0x%08x)\n", (unsigned int)b);
+                    log_flush();
+                    re4_tipo_quitar();
+                    if (!g_spawn_done) {
+                        re4_spawn_klauser();   // la ficha de Krauser para Leon (v1.38)
+                    } else {
+                        re4_klauser_quitar();
+                    }
+                } else if (!combo2) {
+                    g_combo2_prev = 0;
                 }
             }
         }
