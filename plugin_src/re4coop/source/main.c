@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000133; // 1.36
+attr_public uint32_t g_pluginVersion = 0x00000137; // 1.37
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.36"
+#define RE4COOP_VER_STR "1.37"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -218,6 +218,28 @@ static int32_t re4_rd32(const unsigned char *p) {
 
 static int re4_in_code(uint64_t v) {
     return v >= g_code_lo && v < g_code_hi;
+}
+
+static int re4_in_code(uint64_t v);
+static int re4_in_module(uint64_t v);
+
+// Devuelve a donde apunta un "lea rXX,[rip+desplazamiento]" (bytes 48/4c 8d .. dd dd dd dd).
+// La cuenta se hace sobre la direccion REAL de la instruccion. Ese fue el fallo de la 1.36: se
+// sumaba el desplazamiento sobre la base del juego, y el resultado caia en el codigo del propio
+// ejecutable en vez de en los datos. Al pasarselo a una funcion del juego que hace [rdi+0x10]
+// con lo que le dan, el juego se cae sin remedio.
+static uintptr_t re4_lea_target(uintptr_t insn) {
+    const unsigned char *p;
+    int32_t d;
+    if (!re4_in_module((uint64_t)insn) || !re4_in_code((uint64_t)insn)) {
+        return 0;
+    }
+    p = (const unsigned char *)insn;
+    if ((p[0] != 0x48 && p[0] != 0x4c) || p[1] != 0x8d) {
+        return 0;
+    }
+    d = re4_rd32(p + 3);
+    return (uintptr_t)((int64_t)insn + 7 + (int64_t)d);
 }
 
 static int re4_in_module(uint64_t v) {
@@ -680,12 +702,14 @@ static void re4_probe_ctor_sites(void) {
 // el sitio que carga su vtable es +0x37064f y la funcion empieza justo antes, con el
 // clasico "55 48 89 e5" (push rbp / mov rbp,rsp).
 #define RE4_KLAUSER_CTOR  0x000370640ULL
-// v1.36: el fabricante, ya desmontado (ver el comentario de re4_factory_report).
-#define RE4_KLAUSER_WRAPPER 0x0003718beULL   // el sitio del juego que pide el personaje
-#define RE4_KLAUSER_FACTORY 0x0002ffd70ULL   // fabrica POR NOMBRE: recibe el texto y devuelve el objeto
+// v1.37: el fabricante y la tabla de clases, ya bien leidos (ver re4_registry_report).
+#define RE4_KLAUSER_SPAWN   0x0003718a0ULL   // la funcion del juego que PIDE el personaje
+#define RE4_KLAUSER_WRAPPER 0x0003718beULL   // un punto dentro de ella (empieza el "test")
+#define RE4_KLAUSER_FACTORY 0x0002ffd70ULL   // recorre la tabla de clases y fabrica el objeto
 #define RE4_KLAUSER_ATTACH  0x0002ffe60ULL   // engancha el objeto nuevo al que lo pidio
 #define RE4_KLAUSER_PREP    0x000301a40ULL   // lo que hace el juego antes de pedirlo
-#define RE4_KLAUSER_NAME    0x0068f6f3ULL    // el texto "cPlKlauser" que usa el propio juego
+#define RE4_REG_LEA         0x0003718d2ULL   // el "lea rdi,[tabla]" que hay antes del fabricante
+#define RE4_CTOR_MGR_LEA    0x000370670ULL   // el "lea r14,[gestor]" del propio constructor
 #define RE4_CALLERS_MAX   6
 #define RE4_CALLER_BEFORE 96
 #define RE4_CALLER_AFTER  48
@@ -752,22 +776,23 @@ static void re4_scan_callers(uintptr_t target_off, const char *label) {
 //      mov rdi,rbx                     ; el que pide (un gestor del juego)
 //      call +0x301a40                  ; 1) lo prepara
 //      mov rax,[rbx+0x920]
-//      lea rdi,[rip+...+0x68f6f3]      ; 2) el TEXTO de la clase, sacado de la memoria del
-//                                      ;    propio juego: "cPlKlauser"
+//      lea rdi,[tabla de clases]       ; 2) NO es un texto: es la TABLA DE CLASES del juego
+//                                      ;    (vive en +0xa8f6f8; ver la 1.37)
 //      mov rsi,r15
 //      mov rdx,r14
-//      call +0x2ffd70                  ;    EL FABRICANTE POR NOMBRE: devuelve el objeto en rax
+//      call +0x2ffd70                  ;    recorre la tabla y fabrica el objeto (en rax)
 //      test rax,rax / jz salir         ; 3) si no devolvio nada, se va sin hacer nada
 //      mov rdi,rbx / mov rsi,rax
 //      jmp +0x2ffe60                   ; 4) y engancha el objeto nuevo al que lo pidio
 //
-// O sea: el juego tiene una funcion (+0x2ffd70) que, dada la CADENA DE TEXTO de una clase,
-// fabrica el personaje entero con memoria del propio juego. Eso es exactamente lo que hay que
-// llamar. La 1.35 llamaba al constructor a pelo con memoria del plugin y el juego se cayo al
-// instante (el log de la 1.35 murio justo en esa llamada), asi que ahora se le pide al juego.
+// La 1.36 supuso que eso era el TEXTO de la clase y le paso una direccion calculada a mano. La
+// cuenta estaba mal (hay que sumar el desplazamiento sobre la direccion REAL de la instruccion,
+// no sobre la base del juego), asi que le paso una direccion de CODIGO. Como el fabricante hace
+// [rdi+0x10] con lo que le dan, ahi se acabo: CE-34878-0. Con la cuenta bien, lo que recibe es la
+// tabla de clases del juego, que es lo que de verdad hay que leer.
 //
-// Esta funcion solo escribe en el log: el texto de la clase, el codigo del fabricante y el del
-// constructor. No toca nada del juego.
+// Esta funcion solo escribe en el log: la tabla, el codigo del fabricante y el del constructor.
+// No toca nada del juego.
 static int re4_safe_str(uintptr_t a, char *out, int max) {
     if (!re4_in_module(a)) {
         out[0] = 0;
@@ -790,17 +815,15 @@ static int re4_safe_str(uintptr_t a, char *out, int max) {
 }
 
 static void re4_factory_report(void) {
-    char nm[40];
-    LOGF("\n== FABRICANTE v1.36: el juego fabrica por NOMBRE (+0x%llx) ==\n",
+    uintptr_t reg = re4_lea_target(g_base + RE4_REG_LEA);
+    LOGF("\n== FABRICANTE v1.37: la tabla de datos que recibe (+0x%llx) ==\n",
          (unsigned long long)RE4_KLAUSER_FACTORY);
-    if (re4_safe_str(g_base + RE4_KLAUSER_NAME, nm, (int)sizeof(nm))) {
-        LOGF("   el texto de clase que usa el juego (+0x%llx) es: \"%s\"\n",
-             (unsigned long long)RE4_KLAUSER_NAME, nm);
-    } else {
-        LOGF("   en +0x%llx no hay un texto legible (la direccion puede variar)\n",
-             (unsigned long long)RE4_KLAUSER_NAME);
-    }
-    LOGF("   el fabricante recibe el nombre en rdi y dos datos mas en rsi/rdx. Codigo:\n");
+    LOGF("   ojo: lo que le da el juego no es un texto, es una TABLA (y esa fue la caida de la\n");
+    LOGF("   v1.36: el lea se sumo sobre la base del juego en vez de sobre su propia direccion).\n");
+    LOGF("   el lea de +0x%llx apunta a 0x%llx (+0x%llx desde la base)\n",
+         (unsigned long long)RE4_REG_LEA, (unsigned long long)reg,
+         (unsigned long long)(reg ? (uint64_t)(reg - g_base) : (uint64_t)0));
+    LOGF("   el fabricante recibe la tabla en rdi y dos datos mas en rsi/rdx. Codigo:\n");
     re4_dump_window(g_base + RE4_KLAUSER_FACTORY, g_base + RE4_KLAUSER_FACTORY + 0xc0,
                     g_base + RE4_KLAUSER_FACTORY);
     log_flush();
@@ -3709,14 +3732,15 @@ static int re4_ashley_valid(void) {
 //     ...
 //
 // O sea: `void crear_krauser(void *memoria)`. La 1.35 le dio un bloque del PROPIO PLUGIN y el
-// juego se cayo al instante dentro de esa llamada (el log murio justo ahi). Conclusion: al
-// constructor no le vale cualquier memoria, o necesita algo que el fabricante hace antes. Asi
-// que la 1.36 ya no lo llama a pelo: le PIDE el personaje al fabricante del juego (+0x2ffd70),
-// que es quien sabe reservar la memoria y montarlo todo. Solo si ese devuelve un bloque vacio
-// se llama al constructor, y con ESA memoria, que ya es del juego.
+// juego se cayo al instante dentro de esa llamada. La 1.36, en vez de llamarlo, le paso al
+// fabricante una direccion mal calculada y el juego se cayo igual. Dos caidas seguidas por el
+// mismo motivo de fondo: llamar a ciegas a funciones del juego cuyo argumento no se conoce bien.
 //
-// AVISO: es un experimento y se pulsa a mano, no sale solo. Cada paso se escribe en el log
-// ANTES de darlo: si el juego se cae, la ultima linea dice exactamente donde se quedo.
+// La 1.37 cambia de metodo: NO LLAMA A NADA. Solo lee la tabla de clases del juego (la que el
+// fabricante recorre) y la escribe en el log, entrada por entrada y con cada valor puesto nombre.
+// Asi se ve cual es la entrada de cPlKlauser, cuanto mide y quien la crea, sin ningun riesgo.
+//
+// AVISO: se pulsa a mano con el combo, no sale solo.
 #define RE4_BTN_L3 0x00000002u   // clic del stick izquierdo
 #define RE4_BTN_L1 0x00000400u
 #define RE4_BTN_R1 0x00000800u
@@ -3731,80 +3755,250 @@ static int re4_looks_like_object(uint64_t vt) {
     return vt >= (uint64_t)g_base && vt < (uint64_t)g_base + 0x00a00000ULL;
 }
 
+// ---- v1.37: EL MAPA DE LA CLASE (solo lectura, no se llama a nada del juego) ----
+//
+// La 1.36 se cayo al instante. El motivo estaba en la cuenta de una direccion: al "lea" hay que
+// sumarle el desplazamiento sobre la direccion REAL de la instruccion, no sobre la base del
+// juego. Con la cuenta mal, el fabricante recibio una direccion de CODIGO en vez de la tabla de
+// datos que espera, hizo [rdi+0x10] y el juego se cayo.
+//
+// Con la cuenta bien, la tabla de clases del juego es un dato que se puede LEER: dice cuantas
+// clases hay, cuanto mide cada entrada y donde empiezan. Cada entrada es una clase, con lo que
+// la crea y lo que mide. Todo eso se vuelca aqui, entrada por entrada y con cada valor puesto
+// nombre (si es una tabla de clase conocida, si es codigo, si es un dato). Con ese mapa se ve la
+// entrada de cPlKlauser sin tocar nada y sin riesgo de caida.
+#define RE4_KLAUSER_VTABLE 0x000d28410ULL
+#define RE4_LEON_VTABLE    0x000d28500ULL
+#define RE4_KLAUSER_THUNK  0x000371920ULL
+#define RE4_MAP_MAX        48
+#define RE4_MAP_SITES      6
+
+// Lee 8 bytes si esa direccion se puede leer (se prueba copiandolos a un archivo, sin riesgo).
+static int re4_qword(uintptr_t a, uint64_t *out) {
+    if (!re4_readable((uint64_t)a, 8)) {
+        return 0;
+    }
+    *out = re4_rd64((const unsigned char *)a);
+    return 1;
+}
+
+static uint32_t re4_dword(uintptr_t a) {
+    return (uint32_t)re4_rd32((const unsigned char *)a);
+}
+
+static void re4_hex_dump(uintptr_t a, int n, const char *label) {
+    int ok = re4_readable((uint64_t)a, (size_t)n);
+    LOGF("   %s: 0x%llx (%d bytes)%s\n", label, (unsigned long long)a, n,
+         ok ? "" : "  <- NO SE PUEDE LEER");
+    if (!ok) {
+        return;
+    }
+    for (int i = 0; i < n; i += 16) {
+        LOGF("      +%03x:", i);
+        for (int k = 0; k < 16 && i + k < n; k++) {
+            LOGF(" %02x", (unsigned int)*(const unsigned char *)(a + (uintptr_t)(i + k)));
+        }
+        LOGF("\n");
+    }
+}
+
+// Le pone nombre a un dato de la tabla: la clase si es una tabla de clase conocida, el
+// desplazamiento si es codigo, y si es un dato del juego su desplazamiento.
+static void re4_tag_value(uint64_t v) {
+    if (v == (uint64_t)g_base + RE4_KLAUSER_VTABLE) {
+        LOGF(" KRAUSER(tabla)");
+        return;
+    }
+    if (v == (uint64_t)g_base + RE4_LEON_VTABLE) {
+        LOGF(" LEON(tabla)");
+        return;
+    }
+    if (v == (uint64_t)g_base + RE4_KLAUSER_THUNK) {
+        LOGF(" CREADOR");
+        return;
+    }
+    for (int i = 0; i < g_ncen; i++) {
+        if ((uint64_t)g_cen[i].addr == v) {
+            LOGF(" tabla:%s", re4_cen_name(i));
+            return;
+        }
+    }
+    if (re4_in_code(v)) {
+        LOGF(" codigo:+0x%llx", (unsigned long long)(v - (uint64_t)g_base));
+        return;
+    }
+    if (re4_in_module(v)) {
+        LOGF(" datos:+0x%llx", (unsigned long long)(v - (uint64_t)g_base));
+    }
+}
+
+// Vuelca la tabla de clases: cabecera, y luego sus entradas con cada dato puesto nombre.
+static void re4_registry_report(uintptr_t leon) {
+    uintptr_t reg = re4_lea_target(g_base + RE4_REG_LEA);
+    uintptr_t arr = 0;
+    uint64_t vt = 0;
+    uint64_t arrv = 0;
+    uint32_t cnt = 0;
+    uint32_t step = 0;
+
+    LOGF("\n== REGISTRO DE CLASES v1.37: la tabla que recibe el fabricante ==\n");
+    if (reg == 0) {
+        LOGF("   no pude leer el lea de +0x%llx: nada que hacer\n",
+             (unsigned long long)RE4_REG_LEA);
+        return;
+    }
+    LOGF("   el lea de +0x%llx apunta a 0x%llx (+0x%llx desde la base)\n",
+         (unsigned long long)RE4_REG_LEA, (unsigned long long)reg,
+         (unsigned long long)(reg - g_base));
+    if (!re4_qword(reg, &vt) || !re4_qword(reg + 8, &arrv)) {
+        LOGF("   no puedo leer la tabla; me quedo aqui\n");
+        return;
+    }
+    arr = (uintptr_t)arrv;
+    cnt = re4_dword(reg + 0x10);
+    step = re4_dword(reg + 0x14);
+    LOGF("   vtable de la tabla=0x%llx", (unsigned long long)vt);
+    re4_tag_value(vt);
+    LOGF("\n   entradas=0x%llx  cuantas=%u  cuanto mide cada una=%u\n",
+         (unsigned long long)arr, cnt, step);
+    re4_hex_dump(reg, 0x40, "la tabla entera");
+    log_flush();
+    if (arr == 0 || cnt == 0 || cnt > 4096 || step < 0x10 || step > 0x400 ||
+        !re4_readable((uint64_t)arr, (size_t)step)) {
+        LOGF("   (esos numeros no me cuadran para recorrerla; me quedo con el volcado)\n");
+    } else {
+        LOGF("\n   entradas de la tabla (cada valor, con su nombre si lo tiene):\n");
+        for (uint32_t i = 0; i < cnt && i < RE4_MAP_MAX; i++) {
+            uintptr_t e = arr + (uintptr_t)((uint64_t)i * (uint64_t)step);
+            uint64_t q[4];
+            if (!re4_readable((uint64_t)e, (size_t)step)) {
+                LOGF("   [%02u] 0x%llx (no se puede leer); paro\n", i,
+                     (unsigned long long)(e - g_base));
+                break;
+            }
+            for (int k = 0; k < 4; k++) {
+                q[k] = 0;
+                re4_qword(e + (uintptr_t)(k * 8), &q[k]);
+            }
+            LOGF("   [%02u] +0x%llx:", i, (unsigned long long)(e - g_base));
+            for (int k = 0; k < 4; k++) {
+                LOGF(" %016llx", (unsigned long long)q[k]);
+            }
+            for (int k = 0; k < 4; k++) {
+                re4_tag_value(q[k]);
+            }
+            LOGF("\n");
+            if ((i % 8) == 7) {
+                log_flush();
+            }
+        }
+        if (cnt > RE4_MAP_MAX) {
+            LOGF("   (solo las %d primeras de %u)\n", RE4_MAP_MAX, cnt);
+        }
+    }
+    log_flush();
+
+    // El gestor que mira el constructor. Si esta vacio, el prologo todavia no lo tiene, y por eso
+    // el constructor se cayo en la 1.35: no habia donde darse de alta.
+    {
+        uintptr_t mg = re4_lea_target(g_base + RE4_CTOR_MGR_LEA);
+        uint64_t m1 = 0;
+        uint64_t m2 = 0;
+        uint64_t off = 0;
+        LOGF("\n   el constructor mira un gestor global en 0x%llx", (unsigned long long)mg);
+        if (mg == 0) {
+            LOGF(" (no pude leer el lea)\n");
+        } else {
+            LOGF(" (+0x%llx)\n", (unsigned long long)(mg - g_base));
+            if (re4_qword(mg, &m1)) {
+                LOGF("      su contenido = 0x%llx%s\n", (unsigned long long)m1,
+                     m1 == 0 ? "  <- VACIO: el juego aun no ha creado el gestor" : "");
+                if (m1 != 0 && re4_qword((uintptr_t)m1 + 0x70, &m2)) {
+                    LOGF("      [+0x70] = 0x%llx%s\n", (unsigned long long)m2,
+                         m2 == 0 ? "  <- VACIO" : "");
+                    if (m2 != 0 && re4_qword((uintptr_t)m2 + 0x68, &off)) {
+                        LOGF("      [+0x68] = 0x%llx (lo usa como desplazamiento)\n",
+                             (unsigned long long)off);
+                    }
+                }
+            }
+        }
+    }
+
+    // El gestor de Leon, y el hueco que la funcion del juego mira antes de crear a nadie.
+    if (leon != 0) {
+        uint64_t mm = 0;
+        uint64_t slot = 0;
+        LOGF("\n   Leon: su [obj+0x920]");
+        if (re4_qword(leon + 0x920, &mm) && mm != 0) {
+            LOGF(" = 0x%llx (+0x%llx)\n", (unsigned long long)mm,
+                 (unsigned long long)((uintptr_t)mm - g_base));
+            if (re4_qword((uintptr_t)mm + 0x48, &slot)) {
+                LOGF("      [eso+0x48] = 0x%llx  <- el hueco que el juego mira antes de crear\n",
+                     (unsigned long long)slot);
+                re4_tag_value(slot);
+                LOGF("\n");
+            }
+            re4_hex_dump((uintptr_t)mm, 0x60, "el gestor de Leon");
+        } else {
+            LOGF(" no se puede leer\n");
+        }
+    }
+    log_flush();
+}
+
+// Busca en TODO el juego los sitios que guardan ese numero (una direccion del juego). Son las
+// tablas donde el juego apunta "esta clase se crea asi". Solo lee.
+static void re4_ptr_sites(uint64_t val, const char *label, int maxsites) {
+    int found = 0;
+    LOGF("   donde guarda el juego %s (0x%llx):\n", label, (unsigned long long)val);
+    for (int s = 0; s < g_nseg && found < maxsites; s++) {
+        uintptr_t lo = (uintptr_t)g_seg[s].p;
+        uintptr_t hi = lo + g_seg[s].n;
+        for (uintptr_t a = lo; a + 8 <= hi && found < maxsites; a += 4) {
+            if (re4_rd64((const unsigned char *)a) != val) {
+                continue;
+            }
+            found++;
+            LOGF("      en +0x%llx\n", (unsigned long long)(a - g_base));
+            for (int k = -4; k <= 4; k++) {
+                uintptr_t x = a + (uintptr_t)(k * 8);
+                uint64_t w = 0;
+                if (x < lo || x + 8 > hi || !re4_qword(x, &w)) {
+                    continue;
+                }
+                LOGF("        %+4d: %016llx", k * 8, (unsigned long long)w);
+                re4_tag_value(w);
+                LOGF("\n");
+            }
+            log_flush();
+        }
+    }
+    if (found == 0) {
+        LOGF("      (ninguno: el juego lo calcula al vuelo, no lo guarda como numero suelto)\n");
+    }
+}
+
 static uintptr_t re4_spawn_klauser(void) {
+    uintptr_t leon;
     if (g_spawn_done) {
         return 0;
     }
-    uintptr_t leon = re4_leon_known();
-    if (leon == 0) {
-        LOGF("   laboratorio: aun no veo a Leon; no creo nada (pulsa el combo otra vez en unos s)\n");
-        log_flush();
-        return 0;
-    }
     g_spawn_done = 1;
-    float lx = re4_bits_to_float(re4_field_bits(leon, 0x24));
-    float ly = re4_bits_to_float(re4_field_bits(leon, 0x28));
-    float lz = re4_bits_to_float(re4_field_bits(leon, 0x44));
-    float la = re4_bits_to_float(re4_field_bits(leon, 0xb4));
-    LOGF("\n== LABORATORIO v1.36: que el juego fabrique a KRAUSER ==\n");
-    LOGF("   Leon de referencia: obj=0x%llx x=%.1f y=%.1f z=%.1f angulo=%.3f\n",
-         (unsigned long long)leon, lx, ly, lz, la);
-    LOGF("   1) pidiendole al juego su propia clase cPlKlauser (+0x%llx) ...\n",
-         (unsigned long long)RE4_KLAUSER_NAME);
-    LOGF("      (si el juego se cae, esta es la ultima linea del log; el bloque FABRICANTE\n");
-    LOGF("       de arriba ya trae su codigo y con eso sigo)\n");
+    leon = re4_leon_known();
+    LOGF("\n== LABORATORIO v1.37: el mapa de la clase (SOLO LECTURA) ==\n");
+    LOGF("   aqui NO se llama a nada del juego: se lee y se escribe el log. No puede caerse.\n");
+    LOGF("   Leon de referencia: obj=0x%llx\n", (unsigned long long)leon);
     log_flush();
-    typedef uintptr_t (*Re4Make)(const char *, uintptr_t, uintptr_t);
-    Re4Make make = (Re4Make)(uintptr_t)(g_base + RE4_KLAUSER_FACTORY);
-    uintptr_t o = make((const char *)(uintptr_t)(g_base + RE4_KLAUSER_NAME), 0, 0);
-    LOGF("      volvio: 0x%llx\n", (unsigned long long)o);
+    re4_registry_report(leon);
+    LOGF("\n   donde tiene el juego apuntado el creador de cPlKlauser:\n");
+    re4_ptr_sites((uint64_t)g_base + RE4_KLAUSER_THUNK, "el creador (+0x371920)", RE4_MAP_SITES);
+    LOGF("\n   y donde tiene apuntada su tabla de clase:\n");
+    re4_ptr_sites((uint64_t)g_base + RE4_KLAUSER_VTABLE, "la tabla de cPlKlauser", RE4_MAP_SITES);
+    LOGF("\n   fin del mapa. Nada tocado: el juego sigue entero.\n");
     log_flush();
-    if (o == 0) {
-        LOGF("   2) el juego no devolvio nada y no he tocado nada mas: sigue entero.\n");
-        LOGF("      (en el bloque FABRICANTE del log se ve que datos acompanan al nombre)\n");
-        log_flush();
-        return 0;
-    }
-    uint64_t vt = re4_rd64((const unsigned char *)o);
-    LOGF("      tabla de clase del objeto nuevo: 0x%llx (la de Krauser es 0x%llx)\n",
-         (unsigned long long)vt, (unsigned long long)g_ash_vt);
-    log_flush();
-    if (!re4_looks_like_object(vt)) {
-        LOGF("   2) el bloque viene sin construir: lo construyo con la memoria DEL JUEGO\n");
-        log_flush();
-        typedef void (*Re4Ctor)(void *);
-        Re4Ctor ctor = (Re4Ctor)(uintptr_t)(g_base + RE4_KLAUSER_CTOR);
-        ctor((void *)o);
-        vt = re4_rd64((const unsigned char *)o);
-        LOGF("      volvio; tabla de clase = 0x%llx\n", (unsigned long long)vt);
-        log_flush();
-    }
-    if (!re4_looks_like_object(vt)) {
-        LOGF("   3) eso no parece un personaje del juego: no lo adopto, nada roto\n");
-        log_flush();
-        return 0;
-    }
-    // 3) al lado de Leon (150 unidades a un costado, para no nacer dentro de el).
-    float a = re4_wrapf(la);
-    float nx = lx + re4_cosf(a) * 150.0f;
-    float nz = lz + re4_sinf(a) * 150.0f;
-    re4_set_field(o, 0x24, re4_float_to_bits(nx));
-    re4_set_field(o, 0x28, re4_float_to_bits(ly));
-    re4_set_field(o, 0x44, re4_float_to_bits(nz));
-    re4_set_field(o, 0xb4, re4_float_to_bits(a));
-    re4_set_field(o, 0x18, re4_float_to_bits(re4_cosf(a)));
-    re4_set_field(o, 0x20, re4_float_to_bits(re4_sinf(a)));
-    re4_set_field(o, 0x38, re4_float_to_bits(-re4_sinf(a)));
-    re4_set_field(o, 0x40, re4_float_to_bits(re4_cosf(a)));
-    re4_set_field(o, 0x0a4, re4_float_to_bits(nx));
-    re4_set_field(o, 0x0ac, re4_float_to_bits(nz));
-    re4_set_field(o, 0x128, re4_float_to_bits(nx));
-    re4_set_field(o, 0x130, re4_float_to_bits(nz));
-    LOGF("   3) puesto al lado de Leon: x=%.1f y=%.1f z=%.1f angulo=%.3f\n", nx, ly, nz, a);
-    LOGF("   4) desde ahora el mando 2 lleva a ESTE Krauser. Muevelo con el stick izquierdo.\n");
-    LOGF("      su tabla de clase es 0x%llx\n", (unsigned long long)vt);
-    log_flush();
-    return o;
+    notify_step(7, "mapa de clases escrito en el log (nada tocado)");
+    return 0;
 }
 
 // Hilo propio: busca a Ashley cada 8 s hasta que aparece, y desde ahi la mueve con el mando 2.
