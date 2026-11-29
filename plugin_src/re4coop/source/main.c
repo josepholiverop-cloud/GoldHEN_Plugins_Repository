@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000011d; // 1.29
+attr_public uint32_t g_pluginVersion = 0x0000011e; // 1.30
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.29"
+#define RE4COOP_VER_STR "1.30"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2304,6 +2304,13 @@ static float g_cam_lx0;
 static float g_cam_lz0;
 static float g_cam_sx0;
 static float g_cam_sy0;
+// v1.30: en vez de fiar la camara a UNA sola medida (que podia salir ruidosa y dejar
+// los ejes cruzados para siempre), se guardan varias medidas y se fija cuando 3 de ellas
+// coinciden (dentro de 20 grados). Si no coinciden, se sigue midiendo hasta acertar.
+#define RE4_CAM_BUF 8
+static float g_cam_buf[RE4_CAM_BUF];
+static int g_cam_nbuf;
+static int g_cam_bufpos;
 static int g_ash_tgt_ok;                // hay una posicion de destino viva
 static float g_ash_tgt_x;
 static float g_ash_tgt_z;
@@ -2619,21 +2626,56 @@ static void re4_cam_calib_tick(void) {
     float ddz = lzp - g_cam_lz0;
     float mv = re4_distf(ddx, ddz);
     int same = (g_cam_sx0 * sx + g_cam_sy0 * sy) > (0.85f * s0 * s1);
-    if (s0 > 0.35f && s1 > 0.35f && same && mv > 40.0f && mv < 1200.0f) {
+    if (s0 > 0.5f && s1 > 0.5f && same && mv > 100.0f && mv < 1200.0f) {
         float yaw = re4_wrapf(re4_atan2f(ddx, -ddz) - re4_atan2f(g_cam_sx0, g_cam_sy0));
         if (!g_cam_ok) {
-            g_cam_yaw = yaw;
-            g_cam_ok = 1;
-            LOGF("   camara: desfase aprendido %.0f grados (Leon ando %.0f con el stick %.0f,%.0f)\n",
-                 yaw * 57.2958f, mv, g_cam_sx0 * 127.0f, g_cam_sy0 * 127.0f);
-            LOGF("   camara FIJADA: ya no se actualiza mas (para que no baile si una medida sale ruidosa)\n");
-            log_flush();
+            // v1.30: acumular la medida y fijar solo cuando 3 medidas coinciden (dentro de
+            // 20 grados). Una sola medida puede salir ruidosa (Leon choca con una pared, la
+            // camara se movio a medias...) y dejar los ejes cruzados para siempre. Con 3
+            // medidas en direcciones distintas el ruido se cancela y el desfase queda bien.
+            if (g_cam_nbuf < RE4_CAM_BUF) {
+                g_cam_buf[g_cam_nbuf++] = yaw;
+            } else {
+                g_cam_buf[g_cam_bufpos] = yaw;
+                g_cam_bufpos = (g_cam_bufpos + 1) % RE4_CAM_BUF;
+            }
+            // calcular media circular y dispersion de las medidas acumuladas
+            float C = 0.0f, S = 0.0f;
+            for (int ci = 0; ci < g_cam_nbuf; ci++) {
+                C += re4_cosf(g_cam_buf[ci]);
+                S += re4_sinf(g_cam_buf[ci]);
+            }
+            float mean = re4_atan2f(S, C);
+            float maxdev = 0.0f;
+            for (int ci = 0; ci < g_cam_nbuf; ci++) {
+                float dev = re4_absf(re4_wrapf(g_cam_buf[ci] - mean));
+                if (dev > maxdev) maxdev = dev;
+            }
+            int n = g_cam_nbuf;
+            if (n >= 3 && maxdev < 0.349f) {   // 20 grados en radianes
+                g_cam_yaw = mean;
+                g_cam_ok = 1;
+                LOGF("   camara: desfase aprendido %.0f grados (%d medidas, dispersion %.0f grados)\n",
+                     mean * 57.2958f, n, maxdev * 57.2958f);
+                LOGF("   camara FIJADA: ya no se actualiza mas\n");
+                log_flush();
+            } else if (n >= RE4_CAM_BUF) {
+                // no se ponen de acuerdo: fijar en la mediana de lo acumulado como mejor
+                // esfuerzo y seguir (mejor esto que quedarse sin camara).
+                g_cam_yaw = mean;
+                g_cam_ok = 1;
+                LOGF("   camara: desfase aproximado %.0f grados (%d medidas, dispersion %.0f grados) FIJADO por mejor esfuerzo\n",
+                     mean * 57.2958f, n, maxdev * 57.2958f);
+                LOGF("   camara FIJADA: ya no se actualiza mas\n");
+                log_flush();
+            } else {
+                LOGF("   camara: medida %.0f grados acumulada (%d/%d, dispersion %.0f grados)\n",
+                     yaw * 57.2958f, n, 3, maxdev * 57.2958f);
+                log_flush();
+            }
         }
-        // v1.29: una vez aprendido, el desfase queda FIJO. Antes se refrescaba cada 0,5 s con
-        // un filtro de 0,3, y si una medida salia ruidosa (zigzag de Leon, teletransporte de
-        // Ashley) el desfase saltaba y los ejes se cruzaban. Ahora se queda quieto.
-        // Si giras la camara del juego con el stick derecho, Ashley se desvia un poco; para
-        // recalibrar basta con salir y entrar al nivel (la camara se vuelve a medir sola).
+        // v1.30: una vez aprendido, el desfase queda FIJO. Para recalibrar (si giras mucho
+        // la camara del juego) basta con salir y entrar al nivel.
     }
     g_cam_win = 1;
     g_cam_lx0 = lxp;
