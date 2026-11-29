@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x0000011f; // 1.31
+attr_public uint32_t g_pluginVersion = 0x00000120; // 1.32
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.31"
+#define RE4COOP_VER_STR "1.32"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -2269,6 +2269,12 @@ static void re4_hook_keep(void) {
 // cada frame; el sitio de verdad esta en otro campo del mismo objeto. La 1.27 vuelca el
 // objeto, busca copias exactas de su X y su Z, y las prueba una por una.
 #define RE4_ASH_HZ    120
+// v1.32: margen de espera antes de empezar a buscar. La pelea de Krauser se prueba desde
+// la maquina de guardado que hay antes de su zona, asi que hay que dar tiempo a llegar
+// andando con el mando 1. Durante la espera el mando 2 sigue jugando con Leon, como siempre,
+// y el plugin no busca nada (asi no se engancha a un muñeco de la escena anterior ni gasta
+// tiempo en los menus). Cumplido el plazo, busca cada 8 s sin parar hasta encontrarlo.
+#define RE4_ASH_WAIT_SEC 120
 #define RE4_ASH_SPEED 1100.0f
 #define RE4_ASH_DEAD  30
 #define RE4_ASH_MAXC     8
@@ -2346,7 +2352,7 @@ static void re4_ash_vts_init(void) {
         if (g_cen[i].name < 0) {
             continue;
         }
-        if (!re4_contains(re4_cen_name(i), "Klauser")) {
+        if (!re4_contains(re4_cen_name(i), "Klaus")) {
             continue;
         }
         uintptr_t a = g_cen[i].addr;
@@ -2428,11 +2434,11 @@ static int re4_ash_class(uint64_t vt) {
         return 1;
     }
     int pc = re4_pc_index(vt);
-    if (pc >= 0 && re4_contains(re4_ash_vt_name(g_pc_vt[pc]), "Klauser")) {
+    if (pc >= 0 && re4_contains(re4_ash_vt_name(g_pc_vt[pc]), "Klaus")) {
         return 1;
     }
     int ci = re4_find_cen(vt);
-    if (ci >= 0 && g_cen[ci].name >= 0 && re4_contains(re4_cen_name(ci), "Klauser")) {
+    if (ci >= 0 && g_cen[ci].name >= 0 && re4_contains(re4_cen_name(ci), "Klaus")) {
         return 1;
     }
     return 0;
@@ -3209,7 +3215,7 @@ static uintptr_t re4_ashley_find(uintptr_t vt, int fast) {
     // aunque la vuelta de arriba se lo haya saltado. Asi, si el censo dice que hay una
     // cSubAshley delante, esa cSubAshley es candidata SIEMPRE, sin depender de ninguna lista.
     for (int i = 0; i < g_pc_n; i++) {
-        if (!re4_contains(re4_ash_vt_name(g_pc_vt[i]), "Klauser")) {
+        if (!re4_contains(re4_ash_vt_name(g_pc_vt[i]), "Klaus")) {
             continue;
         }
         for (int k = 0; k < RE4_PC_OBJ && k < g_pc_cnt[i]; k++) {
@@ -3364,8 +3370,37 @@ static void *re4_ashley_thread(void *arg) {
     int ash_tries = 0;
     long last_log = -100000;
     long total = (long)RE4_ASH_HZ * 60L * 35L;      // 35 minutos de partida
+    // v1.32: la cuenta del margen empieza cuando el mando 2 ya esta enganchado, no al
+    // arrancar el plugin (asi no se gasta en el logo ni en los menus).
+    long search_start = -1;
+    int search_announced = 0;
     for (long i = 0; i < total; i++) {
         g_ash_ticks = i;
+        // v1.32: margen para llegar andando hasta Krauser desde la maquina de guardado.
+        // Durante la espera NO se busca nada: el mando 2 sigue jugando con Leon como siempre.
+        if (search_start < 0 && g_hook_handle >= 0 && g_pad_read != NULL) {
+            search_start = i;
+            LOGF("\n== KRAUSER: %d s de margen para llegar hasta el (el mando 2 sigue con Leon) ==\n",
+                 RE4_ASH_WAIT_SEC);
+            log_flush();
+            notify_step(7, "2 minutos para llegar donde Krauser; el mando 2 sigue con Leon");
+        }
+        int search_ok = (search_start >= 0) &&
+                        (i >= search_start + (long)RE4_ASH_HZ * (long)RE4_ASH_WAIT_SEC);
+        if (search_start >= 0 && !search_ok && (i - search_start) > 0 &&
+            ((i - search_start) % ((long)RE4_ASH_HZ * 20L)) == 0) {
+            long left = (search_start + (long)RE4_ASH_HZ * (long)RE4_ASH_WAIT_SEC - i) /
+                        (long)RE4_ASH_HZ;
+            char wmsg[96];
+            snprintf(wmsg, sizeof(wmsg), "faltan %ld s para empezar a buscar a Krauser", left);
+            notify_step(7, wmsg);
+        }
+        if (search_ok && !search_announced) {
+            search_announced = 1;
+            LOGF("== KRAUSER: se acabo el margen, buscando ya en la escena ==\n");
+            log_flush();
+            notify_step(7, "tiempo cumplido: buscando a KRAUSER ahora mismo...");
+        }
         // v1.24: si el vigilante ha visto que ese objeto no obedece, se suelta aqui (antes de
         // escribir nada mas) y el mando 2 vuelve a Leon en el acto.
         if (g_ash_drop_now) {
@@ -3401,8 +3436,7 @@ static void *re4_ashley_thread(void *arg) {
                 g_ash_push_ticks = 0;
                 g_ash_push_fails = 0;
             }
-            if (g_ash_obj == 0) {
-                // v1.23: se busca desde el primer momento, sin esperar a nadie.
+            if (g_ash_obj == 0 && search_ok) {
                 uintptr_t o = re4_ashley_find(g_ash_vt, fast);
                 if (o != 0) {
                     g_ash_obj = o;
@@ -3428,9 +3462,12 @@ static void *re4_ashley_thread(void *arg) {
                     log_flush();
                     notify_step(7, "KRAUSER ya es tuyo: muevelo con el stick IZQUIERDO del mando 2");
                 } else {
-                    LOGF("   Ashley: todavia no la veo en la escena (miro otra vez en 8 s)\n");
+                    LOGF("   Krauser: todavia no lo veo en la escena (miro otra vez en 8 s)\n");
                     log_flush();
                     ash_tries++;
+                    if ((ash_tries % 4) == 1) {
+                        notify_step(7, "aun no veo a KRAUSER en la escena: sigo buscando");
+                    }
                 }
             }
         }
