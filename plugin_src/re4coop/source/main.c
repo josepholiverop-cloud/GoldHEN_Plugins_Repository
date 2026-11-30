@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - fichas de Leon y Ashley";
+attr_public const char *g_pluginDesc = "RE4 coop - giro puntual del acompanante";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000006;
+attr_public uint32_t g_pluginVersion = 0x00000007;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,16 +101,13 @@ static int open_guest(int *owned)
 }
 
 /* Medición puntual para CUSA04885 01.01. Solo guarda resultados de personajes. */
-#define REPORT "/data/GoldHEN/re4coop_v006.txt"
+#define REPORT "/data/GoldHEN/re4coop_v007.txt"
 #define PENDING REPORT ".part"
-#define SCRATCH "/data/GoldHEN/re4coop_v006.tmp"
+#define SCRATCH "/data/GoldHEN/re4coop_v007.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
-#define CATALOG_ADDRESS 0xe8f6f8u
-#define CATALOG_CLASS 0xd25c58u
-#define RECORD_CLASS 0xd315a8u
-
+#define ASH_YAW 0xb4u
 extern int file_open(const char *, int, int) __asm__("sceKernelOpen");
 extern long file_write(int, const void *, size_t) __asm__("sceKernelWrite");
 extern long file_write_at(int, const void *, size_t, int64_t) __asm__("sceKernelPwrite");
@@ -211,138 +208,66 @@ static int mapped_game(void)
     return base == 0x400000;
 }
 
-/* El formato del catalogo es el registrado en CUSA04885 01.01. */
-typedef struct {
-    uintptr_t type, records;
-    uint32_t count, stride;
-} Catalog;
-
-static int read_catalog(Catalog *c)
+/* Se resuelven las ranuras de nuevo en cada pulsación y antes de escribir. */
+static uintptr_t actor_in_slot(uintptr_t slot, uintptr_t expected)
 {
-    return snapshot(CATALOG_ADDRESS, c, sizeof(*c)) && c->type == CATALOG_CLASS &&
-           actor_pointer(c->records) && c->count > 0 && c->count <= 2000 && c->stride == 424;
+    uintptr_t object, type;
+    if (!snapshot(slot, &object, sizeof(object)) || !actor_pointer(object) ||
+        !snapshot(object, &type, sizeof(type)) || type != expected) return 0;
+    return object;
 }
 
-static int catalog_index(const Catalog *c, uintptr_t record, unsigned *index)
+static const char *turn_ashley(void)
 {
-    uintptr_t vt;
-    if (record < c->records) return 0;
-    uintptr_t diff = record - c->records;
-    if (diff % c->stride || diff / c->stride >= c->count ||
-        !snapshot(record, &vt, sizeof(vt)) || vt != RECORD_CLASS) return 0;
-    *index = (unsigned)(diff / c->stride);
-    return 1;
-}
-
-/* Devuelve un indice solo si el objeto, el enlace y la ficha pasan sus comprobaciones. */
-static const char *model_index(uintptr_t slot, uintptr_t type, const Catalog *c, unsigned *index)
-{
-    uintptr_t obj, vt, link, record;
-    if (!snapshot(slot, &obj, sizeof(obj)) || !actor_pointer(obj) ||
-        !snapshot(obj, &vt, sizeof(vt)) || vt != type) return "sin actor";
-    if (!snapshot(obj + 0x920, &link, sizeof(link)) || !actor_pointer(link)) return "sin enlace";
-    if (!snapshot(link + 0x48, &record, sizeof(record)) || !actor_pointer(record) ||
-        record < c->records) return "sin ficha";
-    if (!catalog_index(c, record, index)) return "fuera de catalogo";
-    uintptr_t current;
-    if (!snapshot(slot, &current, sizeof(current)) || current != obj ||
-        !snapshot(obj + 0x920, &current, sizeof(current)) || current != link ||
-        !snapshot(link + 0x48, &current, sizeof(current)) || current != record)
-        return "lectura cambio";
-    return NULL;
-}
-
-static const char *decimal(unsigned index)
-{
-    static char digits[12];
-    unsigned i = sizeof(digits) - 1;
-    digits[i] = 0;
-    do {
-        digits[--i] = (char)('0' + index % 10);
-        index /= 10;
-    } while (index);
-    return digits + i;
-}
-
-/* Solo los primeros 0xb8 bytes: hasta el campo de giro documentado en el proyecto.
-   Se buscan referencias directas al catalogo y enlaces con ficha en +0x48. */
-static void ashley_candidates(const Catalog *c)
-{
-    static uintptr_t fields[0xb8 / sizeof(uintptr_t)];
-    uintptr_t obj, vt;
-    if (!snapshot(ASH_SLOT, &obj, sizeof(obj)) || !actor_pointer(obj) ||
-        !snapshot(obj, fields, sizeof(fields)) || fields[0] != ASH_CLASS) {
-        screen_add("actor ilegible");
-        return;
+    if (!mapped_game()) return "Juego sin confirmar";
+    uintptr_t leon_slot = 0xea5b10u;
+    uintptr_t leon = actor_in_slot(leon_slot, LEON_CLASS);
+    if (!leon) {
+        leon_slot = 0xd58ee0u;
+        leon = actor_in_slot(leon_slot, LEON_CLASS);
     }
-    unsigned matches = 0;
-    for (size_t i = 1; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-        uintptr_t field = fields[i];
-        if (!actor_pointer(field)) continue;
-        uintptr_t indirect_record = 0;
-        int indirect_read = snapshot(field + 0x48, &indirect_record, sizeof(indirect_record));
-        for (unsigned indirect = 0; indirect <= 1; ++indirect) {
-            if (indirect && !indirect_read) continue;
-            uintptr_t record = indirect ? indirect_record : field;
-            unsigned index;
-            if (!catalog_index(c, record, &index)) continue;
-            uintptr_t current;
-            if (!snapshot(ASH_SLOT, &current, sizeof(current)) || current != obj ||
-                !snapshot(obj, &vt, sizeof(vt)) || vt != ASH_CLASS ||
-                !snapshot(obj + i * sizeof(field), &current, sizeof(current)) || current != field ||
-                (indirect && (!snapshot(field + 0x48, &current, sizeof(current)) ||
-                              current != record))) continue;
-            static const char hex[] = "0123456789abcdef";
-            unsigned off = (unsigned)(i * sizeof(field));
-            static char path[] = "+0x00";
-            path[3] = hex[off >> 4];
-            path[4] = hex[off & 15];
-            if (!matches) {
-                screen_add("candidata ");
-                screen_add(decimal(index));
-                screen_add(" en ");
-                screen_add(path);
-                if (indirect) screen_add("/+0x48");
-            }
-            report_text("Candidata Ashley ");
-            report_text(path);
-            if (indirect) report_text("/+0x48");
-            report_text(" ficha ");
-            report_text(decimal(index));
-            report_text("\n");
-            ++matches;
-        }
-    }
-    if (!matches) screen_add("sin candidata en zona leida");
-    else if (matches > 1) { screen_add(" (rutas: "); screen_add(decimal(matches)); screen_add(")"); }
-}
+    if (!leon) return "Leon sin confirmar";
+    uintptr_t ashley = actor_in_slot(ASH_SLOT, ASH_CLASS);
+    if (!ashley || ashley == leon) return "Ashley sin confirmar";
+    float angle;
+    const uintptr_t yaw = ashley + ASH_YAW;
+    const float pi = 3.14159265f;
+    if (!snapshot(yaw, &angle, sizeof(angle)) || !(angle >= -2*pi && angle <= 2*pi))
+        return "Angulo de Ashley sin confirmar";
 
-static const char *measure_scene(void)
-{
-    static Catalog before, after;
-    if (!mapped_game()) return "No se pudo identificar el juego";
-    if (!read_catalog(&before)) return "Catalogo sin confirmar";
-    unsigned leon = 0, ashley = 0;
-    const char *leon_error = model_index(0xea5b10u, LEON_CLASS, &before, &leon);
-    if (leon_error)
-        leon_error = model_index(0xd58ee0u, LEON_CLASS, &before, &leon);
-    const char *ashley_error = model_index(ASH_SLOT, ASH_CLASS, &before, &ashley);
-    screen_add("Leon: ");
-    screen_add(leon_error ? leon_error : decimal(leon));
-    screen_add(" | Ashley: ");
-    if (!ashley_error) screen_add(decimal(ashley));
-    else if (leon_error) screen_add(ashley_error);
-    else ashley_candidates(&before);
-    if (!read_catalog(&after) || before.records != after.records || before.count != after.count) {
-        screen[0] = 0;
-        return "Catalogo cambio durante la lectura";
-    }
-    return screen;
+    float next = angle + pi / 4;
+    if (next > pi) next -= 2*pi;
+    if (next < -pi) next += 2*pi;
+    /* Los snapshots ocupan el inicio del auxiliar. Reservar otra zona para el giro. */
+    const int64_t turn_offset = 4096;
+    if (file_write_at(temp_fd, &next, sizeof(next), turn_offset) != (long)sizeof(next))
+        return "No se pudo preparar el giro";
+    float current;
+    if (actor_in_slot(leon_slot, LEON_CLASS) != leon ||
+        actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
+        !snapshot(yaw, &current, sizeof(current)) || current != angle || should_stop())
+        return "La escena o el angulo cambio; giro omitido";
+
+    /* Un solo cambio en el campo de giro documentado; se usa la copia de libkernel
+       para que un destino ya inaccesible devuelva un error durante la transferencia. */
+    if (file_read_at(temp_fd, (void *)yaw, sizeof(next), turn_offset) != (long)sizeof(next))
+        return "La consola no completo el giro";
+    if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
+        !snapshot(yaw, &current, sizeof(current)) || current != next)
+        return "Giro enviado; lectura inmediata distinta";
+    wait_us(200000);
+    if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
+        !snapshot(yaw, &current, sizeof(current))) return "Giro leido; escena cambio";
+    float delta = current - next;
+    if (delta > pi) delta -= 2*pi;
+    if (delta < -pi) delta += 2*pi;
+    return delta >= -0.05f && delta <= 0.05f
+        ? "Ashley: giro mantenido 0.2 s" : "Ashley: el angulo volvio a cambiar";
 }
 
 static const char *capture(void)
 {
-    report_text("R3 del invitado recibido. Inicio de la lectura.\n");
+    report_text("R3 del invitado recibido. Solicitud de giro de Ashley.\n");
     temp_fd = file_open(SCRATCH, 0x602, 0600);
     if (temp_fd < 0) return "No se pudo abrir el auxiliar de lectura";
     const char *result;
@@ -352,7 +277,7 @@ static const char *capture(void)
         static const uint64_t marker = 0x524534u;
         uint64_t copy = 0;
         if (snapshot((uintptr_t)&marker, &copy, sizeof(copy)) && copy == marker)
-            result = measure_scene();
+            result = turn_ashley();
         else
             result = "Fallo al copiar datos al auxiliar";
     }
@@ -370,7 +295,7 @@ static void *check_guest(void *arg)
     int handle = -1;
     int released = 0;
     int prompted = 0;
-    const char *result = "v0.06 - No encontre el mando del invitado";
+    const char *result = "v0.07 - No encontre el mando del invitado";
     /* Reintentar mientras el juego inicia sus servicios o se conecta el invitado. */
     for (unsigned tick = 0; tick < 3600 && !should_stop(); ++tick) {
         if (handle < 0 && tick % 20 == 0) {
@@ -387,11 +312,11 @@ static void *check_guest(void *arg)
                 owned = 0;
                 released = 0;
                 prompted = 0;
-                result = "v0.06 - Se perdio la lectura del mando 2";
+                result = "v0.07 - Se perdio la lectura del mando 2";
             } else {
                 const uint32_t r3 = 0x04;
                 if (!prompted) {
-                    NotifyStatic(TEX_ICON_SYSTEM, "v0.06 - Con Ashley en pantalla, pulsa R3 en mando 2");
+                    NotifyStatic(TEX_ICON_SYSTEM, "v0.07 - Con Ashley parada, R3 del mando 2 para girar");
                     prompted = 1;
                 }
                 if (((uint32_t)pad_state[0] & r3) == 0)
@@ -402,7 +327,7 @@ static void *check_guest(void *arg)
                     report_len = 0;
                     overflow = 0;
                     screen[0] = 0;
-                    report_text("RE4COOP v0.06 | Campana\n");
+                    report_text("RE4COOP v0.07 | Campana\n");
                     const char *outcome = capture();
                     if (outcome != screen) screen_add(outcome);
                     report_text(screen);
@@ -411,14 +336,14 @@ static void *check_guest(void *arg)
                     NotifyStatic(TEX_ICON_SYSTEM, screen);
                     tick = 0;
                 }
-                result = "v0.06 - Tiempo terminado sin recibir R3";
+                result = "v0.07 - Tiempo terminado sin recibir R3";
             }
         }
         wait_us(50000);
     }
     if (owned && handle >= 0)
         pad_close(handle);
-    if (!ready) result = "v0.06 - Servicios de mando no disponibles";
+    if (!ready) result = "v0.07 - Servicios de mando no disponibles";
     if (!should_stop() && !samples) NotifyStatic(TEX_ICON_SYSTEM, result);
     return NULL;
 }
@@ -430,10 +355,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.06 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.07 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.06 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.07 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
