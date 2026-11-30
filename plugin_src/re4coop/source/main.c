@@ -5,7 +5,7 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - fichas de Leon y Ashley";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000005;
+attr_public uint32_t g_pluginVersion = 0x00000006;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,9 +101,9 @@ static int open_guest(int *owned)
 }
 
 /* Medición puntual para CUSA04885 01.01. Solo guarda resultados de personajes. */
-#define REPORT "/data/GoldHEN/re4coop_v005.txt"
+#define REPORT "/data/GoldHEN/re4coop_v006.txt"
 #define PENDING REPORT ".part"
-#define SCRATCH "/data/GoldHEN/re4coop_v005.tmp"
+#define SCRATCH "/data/GoldHEN/re4coop_v006.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
@@ -223,6 +223,17 @@ static int read_catalog(Catalog *c)
            actor_pointer(c->records) && c->count > 0 && c->count <= 2000 && c->stride == 424;
 }
 
+static int catalog_index(const Catalog *c, uintptr_t record, unsigned *index)
+{
+    uintptr_t vt;
+    if (record < c->records) return 0;
+    uintptr_t diff = record - c->records;
+    if (diff % c->stride || diff / c->stride >= c->count ||
+        !snapshot(record, &vt, sizeof(vt)) || vt != RECORD_CLASS) return 0;
+    *index = (unsigned)(diff / c->stride);
+    return 1;
+}
+
 /* Devuelve un indice solo si el objeto, el enlace y la ficha pasan sus comprobaciones. */
 static const char *model_index(uintptr_t slot, uintptr_t type, const Catalog *c, unsigned *index)
 {
@@ -232,24 +243,17 @@ static const char *model_index(uintptr_t slot, uintptr_t type, const Catalog *c,
     if (!snapshot(obj + 0x920, &link, sizeof(link)) || !actor_pointer(link)) return "sin enlace";
     if (!snapshot(link + 0x48, &record, sizeof(record)) || !actor_pointer(record) ||
         record < c->records) return "sin ficha";
-    uintptr_t diff = record - c->records;
-    if (diff % c->stride || diff / c->stride >= c->count ||
-        !snapshot(record, &vt, sizeof(vt)) || vt != RECORD_CLASS) return "fuera de catalogo";
+    if (!catalog_index(c, record, index)) return "fuera de catalogo";
     uintptr_t current;
     if (!snapshot(slot, &current, sizeof(current)) || current != obj ||
         !snapshot(obj + 0x920, &current, sizeof(current)) || current != link ||
         !snapshot(link + 0x48, &current, sizeof(current)) || current != record)
         return "lectura cambio";
-    *index = (unsigned)(diff / c->stride);
     return NULL;
 }
 
-static void show_index(const char *error, unsigned index)
+static const char *decimal(unsigned index)
 {
-    if (error) {
-        screen_add(error);
-        return;
-    }
     static char digits[12];
     unsigned i = sizeof(digits) - 1;
     digits[i] = 0;
@@ -257,7 +261,60 @@ static void show_index(const char *error, unsigned index)
         digits[--i] = (char)('0' + index % 10);
         index /= 10;
     } while (index);
-    screen_add(digits + i);
+    return digits + i;
+}
+
+/* Solo los primeros 0xb8 bytes: hasta el campo de giro documentado en el proyecto.
+   Se buscan referencias directas al catalogo y enlaces con ficha en +0x48. */
+static void ashley_candidates(const Catalog *c)
+{
+    static uintptr_t fields[0xb8 / sizeof(uintptr_t)];
+    uintptr_t obj, vt;
+    if (!snapshot(ASH_SLOT, &obj, sizeof(obj)) || !actor_pointer(obj) ||
+        !snapshot(obj, fields, sizeof(fields)) || fields[0] != ASH_CLASS) {
+        screen_add("actor ilegible");
+        return;
+    }
+    unsigned matches = 0;
+    for (size_t i = 1; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        uintptr_t field = fields[i];
+        if (!actor_pointer(field)) continue;
+        uintptr_t indirect_record = 0;
+        int indirect_read = snapshot(field + 0x48, &indirect_record, sizeof(indirect_record));
+        for (unsigned indirect = 0; indirect <= 1; ++indirect) {
+            if (indirect && !indirect_read) continue;
+            uintptr_t record = indirect ? indirect_record : field;
+            unsigned index;
+            if (!catalog_index(c, record, &index)) continue;
+            uintptr_t current;
+            if (!snapshot(ASH_SLOT, &current, sizeof(current)) || current != obj ||
+                !snapshot(obj, &vt, sizeof(vt)) || vt != ASH_CLASS ||
+                !snapshot(obj + i * sizeof(field), &current, sizeof(current)) || current != field ||
+                (indirect && (!snapshot(field + 0x48, &current, sizeof(current)) ||
+                              current != record))) continue;
+            static const char hex[] = "0123456789abcdef";
+            unsigned off = (unsigned)(i * sizeof(field));
+            static char path[] = "+0x00";
+            path[3] = hex[off >> 4];
+            path[4] = hex[off & 15];
+            if (!matches) {
+                screen_add("candidata ");
+                screen_add(decimal(index));
+                screen_add(" en ");
+                screen_add(path);
+                if (indirect) screen_add("/+0x48");
+            }
+            report_text("Candidata Ashley ");
+            report_text(path);
+            if (indirect) report_text("/+0x48");
+            report_text(" ficha ");
+            report_text(decimal(index));
+            report_text("\n");
+            ++matches;
+        }
+    }
+    if (!matches) screen_add("sin candidata en zona leida");
+    else if (matches > 1) { screen_add(" (rutas: "); screen_add(decimal(matches)); screen_add(")"); }
 }
 
 static const char *measure_scene(void)
@@ -270,12 +327,16 @@ static const char *measure_scene(void)
     if (leon_error)
         leon_error = model_index(0xd58ee0u, LEON_CLASS, &before, &leon);
     const char *ashley_error = model_index(ASH_SLOT, ASH_CLASS, &before, &ashley);
-    if (!read_catalog(&after) || before.records != after.records || before.count != after.count)
-        return "Catalogo cambio durante la lectura";
-    screen_add("Fichas | Leon: ");
-    show_index(leon_error, leon);
+    screen_add("Leon: ");
+    screen_add(leon_error ? leon_error : decimal(leon));
     screen_add(" | Ashley: ");
-    show_index(ashley_error, ashley);
+    if (!ashley_error) screen_add(decimal(ashley));
+    else if (leon_error) screen_add(ashley_error);
+    else ashley_candidates(&before);
+    if (!read_catalog(&after) || before.records != after.records || before.count != after.count) {
+        screen[0] = 0;
+        return "Catalogo cambio durante la lectura";
+    }
     return screen;
 }
 
@@ -303,17 +364,13 @@ static const char *capture(void)
 static void *check_guest(void *arg)
 {
     (void)arg;
-    report_len = 0;
-    overflow = 0;
-    screen[0] = 0;
-    int triggered = 0;
-    report_text("RE4COOP v0.05 | Campana | esperando R3 del invitado.\n");
+    unsigned samples = 0;
     int ready = 0;
     int owned = 0;
     int handle = -1;
     int released = 0;
     int prompted = 0;
-    const char *result = "v0.05 - No encontre el mando del invitado";
+    const char *result = "v0.06 - No encontre el mando del invitado";
     /* Reintentar mientras el juego inicia sus servicios o se conecta el invitado. */
     for (unsigned tick = 0; tick < 3600 && !should_stop(); ++tick) {
         if (handle < 0 && tick % 20 == 0) {
@@ -330,39 +387,39 @@ static void *check_guest(void *arg)
                 owned = 0;
                 released = 0;
                 prompted = 0;
-                result = "v0.05 - Se perdio la lectura del mando 2";
+                result = "v0.06 - Se perdio la lectura del mando 2";
             } else {
                 const uint32_t r3 = 0x04;
                 if (!prompted) {
-                    NotifyStatic(TEX_ICON_SYSTEM, "v0.05 - Con Ashley en pantalla, pulsa R3 en mando 2");
+                    NotifyStatic(TEX_ICON_SYSTEM, "v0.06 - Con Ashley en pantalla, pulsa R3 en mando 2");
                     prompted = 1;
                 }
                 if (((uint32_t)pad_state[0] & r3) == 0)
                     released = 1;
                 else if (released) {
-                    triggered = 1;
-                    result = capture();
-                    break;
+                    released = 0;
+                    ++samples;
+                    report_len = 0;
+                    overflow = 0;
+                    screen[0] = 0;
+                    report_text("RE4COOP v0.06 | Campana\n");
+                    const char *outcome = capture();
+                    if (outcome != screen) screen_add(outcome);
+                    report_text(screen);
+                    report_text("\n");
+                    screen_add(save_report() ? " | log OK" : " | log no guardado");
+                    NotifyStatic(TEX_ICON_SYSTEM, screen);
+                    tick = 0;
                 }
-                result = "v0.05 - Tiempo terminado sin recibir R3";
+                result = "v0.06 - Tiempo terminado sin recibir R3";
             }
         }
         wait_us(50000);
     }
     if (owned && handle >= 0)
         pad_close(handle);
-    if (!ready) result = "v0.05 - Servicios de mando no disponibles";
-    if (!should_stop()) {
-        if (triggered) {
-            if (result != screen) screen_add(result);
-            report_text(screen);
-            report_text("\n");
-            screen_add(save_report() ? " | log OK" : " | log no guardado");
-            NotifyStatic(TEX_ICON_SYSTEM, screen);
-        } else {
-            NotifyStatic(TEX_ICON_SYSTEM, result);
-        }
-    }
+    if (!ready) result = "v0.06 - Servicios de mando no disponibles";
+    if (!should_stop() && !samples) NotifyStatic(TEX_ICON_SYSTEM, result);
     return NULL;
 }
 
@@ -373,10 +430,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.05 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.06 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.05 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.06 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
