@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - giro continuo de Ashley con el mando 2";
+attr_public const char *g_pluginDesc = "RE4 coop - giro y prueba de un paso de Ashley";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000009;
+attr_public uint32_t g_pluginVersion = 0x00000010;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -100,14 +100,16 @@ static int open_guest(int *owned)
     return -1;
 }
 
-/* Informes de giro para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v009.txt"
+/* Informes de Ashley para CUSA04885 01.01. */
+#define REPORT "/data/GoldHEN/re4coop_v010.txt"
 #define PENDING REPORT ".part"
-#define SCRATCH "/data/GoldHEN/re4coop_v009.tmp"
+#define SCRATCH "/data/GoldHEN/re4coop_v010.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
+#define ASH_X 0x24u
+#define ASH_Z 0x44u
 extern int file_open(const char *, int, int) __asm__("sceKernelOpen");
 extern long file_write(int, const void *, size_t) __asm__("sceKernelWrite");
 extern long file_write_at(int, const void *, size_t, int64_t) __asm__("sceKernelPwrite");
@@ -224,7 +226,7 @@ static uintptr_t ashley;
 static unsigned confirmed_steps;
 static unsigned angle_changes;
 
-static const char *begin_turn(void)
+static const char *begin_gesture(void)
 {
     confirmed_steps = 0;
     angle_changes = 0;
@@ -290,30 +292,138 @@ static const char *turn_step(float radians, int single)
     return NULL;
 }
 
-static void finish_turn(const char *result)
+static void start_report(void)
 {
-    if (temp_fd >= 0) {
-        file_close(temp_fd);
-        temp_fd = -1;
-    }
     report_len = 0;
     overflow = 0;
-    screen[0] = 0;
-    screen_add(result);
-    report_text("RE4COOP v0.09 | Campana\n");
-    report_text(screen);
-    report_text("\nPasos de giro confirmados: ");
+    report_text("RE4COOP v0.10 | Campana\n");
+}
+
+static void report_uint(unsigned n)
+{
     static char digits[11];
     size_t end = sizeof(digits) - 1;
-    unsigned n = confirmed_steps;
     do {
         digits[--end] = (char)('0' + n % 10);
         n /= 10;
     } while (n);
     report_text(digits + end);
+}
+
+static void finish_report(const char *result)
+{
+    if (temp_fd >= 0) {
+        file_close(temp_fd);
+        temp_fd = -1;
+    }
+    screen[0] = 0;
+    screen_add(result);
+    report_text(screen);
     report_text("\n");
     screen_add(save_report() ? " | log OK" : " | log no guardado");
     NotifyStatic(TEX_ICON_SYSTEM, screen);
+}
+
+static void finish_turn(const char *result)
+{
+    start_report();
+    report_text("Pasos de giro confirmados: ");
+    report_uint(confirmed_steps);
+    report_text("\n");
+    finish_report(result);
+}
+
+/* Las copias que aparecieron en el proyecto anterior no tenían un lugar fijo
+   documentado. Se comparan para el informe; solo se escribe en ASH_X. */
+static float before_step[0x200 / sizeof(float)];
+static float after_step[0x200 / sizeof(float)];
+
+static int close_coord(float a, float b)
+{
+    return a - b >= -1.5f && a - b <= 1.5f;
+}
+
+static void report_delta(float diff)
+{
+    if (!(diff > -200000.0f && diff < 200000.0f)) {
+        report_text("?");
+        return;
+    }
+    if (diff < 0.0f) {
+        report_text("-");
+        diff = -diff;
+    }
+    report_uint((unsigned)(diff + 0.5f));
+}
+
+static void report_copies(float x, float z)
+{
+    static const unsigned gaps[] = {8, 24, 32};
+    unsigned found = 0;
+    report_text("Otras parejas que coincidieron al inicio (desplazamientos en bytes decimales):\n");
+    for (unsigned off = 8; off + 8 < sizeof(before_step); off += 4) {
+        if (off == ASH_X || !close_coord(before_step[off / 4], x)) continue;
+        for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
+            unsigned other = off + gaps[i];
+            if (other >= sizeof(before_step) || other == ASH_Z ||
+                !close_coord(before_step[other / 4], z)) continue;
+            if (++found > 12) continue;
+            report_text("X+"); report_uint(off);
+            report_text(" Z+"); report_uint(other);
+            report_text(" cambio X a 0.2 s: ");
+            report_delta(after_step[off / 4] - before_step[off / 4]);
+            report_text("\n");
+        }
+    }
+    report_text("Total de coincidencias: "); report_uint(found); report_text("\n");
+}
+
+static int same_pair(void)
+{
+    return actor_in_slot(leon_slot, LEON_CLASS) == leon &&
+           actor_in_slot(ASH_SLOT, ASH_CLASS) == ashley;
+}
+
+static const char *test_step(void)
+{
+    const char *error = begin_gesture();
+    if (error) return error;
+    const int have_before = snapshot(ashley, before_step, sizeof(before_step));
+    const uintptr_t location = ashley + ASH_X;
+    float x, z, current;
+    if (!same_pair() || !snapshot(location, &x, sizeof(x)) ||
+        !snapshot(ashley + ASH_Z, &z, sizeof(z)) ||
+        !(x > -100000.0f && x < 99920.0f && z > -100000.0f && z < 100000.0f))
+        return "Paso omitido: posicion sin confirmar";
+
+    /* Un gesto solicita un solo cambio horizontal en el eje X del escenario. */
+    const float target = x + 80.0f;
+    const int64_t stage = 4096;
+    if (file_write_at(temp_fd, &target, sizeof(target), stage) != (long)sizeof(target))
+        return "No se pudo preparar el paso";
+    float current_z;
+    if (!same_pair() || !snapshot(location, &current, sizeof(current)) || current != x ||
+        !snapshot(ashley + ASH_Z, &current_z, sizeof(current_z)) || current_z != z ||
+        should_stop()) return "Paso omitido: Ashley o la escena cambio";
+    if (file_read_at(temp_fd, (void *)location, sizeof(target), stage) != (long)sizeof(target))
+        return "La consola no completo el paso";
+    if (!same_pair() || !snapshot(location, &current, sizeof(current)))
+        return "Paso enviado; lectura inmediata no disponible";
+    report_text("Cambio X inmediato (unidades redondeadas): ");
+    report_delta(current - x); report_text("\n");
+
+    if (wait_us(200000) != 0 || should_stop() || !same_pair() ||
+        !snapshot(location, &current, sizeof(current)) ||
+        !(current > -100000.0f && current < 100000.0f))
+        return "Paso enviado; segunda lectura no disponible";
+    report_text("Cambio X a 0.2 s: "); report_delta(current - x); report_text("\n");
+    if (have_before && close_coord(before_step[ASH_X / 4], x) &&
+        close_coord(before_step[ASH_Z / 4], z) &&
+        snapshot(ashley, after_step, sizeof(after_step)) && same_pair())
+        report_copies(x, z);
+    if (close_coord(current, target)) return "Ashley: posicion mantenida 0.2 s";
+    if (close_coord(current, x)) return "Ashley: posicion de inicio a los 0.2 s";
+    return "Ashley: posicion intermedia o distinta a los 0.2 s";
 }
 
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
@@ -335,6 +445,7 @@ static void *check_guest(void *arg)
     int ready = 0;
     int armed = 0;
     int r3_was_down = 0;
+    int left_centered = 0;
     while (!should_stop()) {
         if (handle < 0) {
             if (!ready) ready = load_services();
@@ -343,7 +454,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.09 - Ashley: manten inclinada la palanca derecha del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.10 - Ashley: palanca izquierda a la derecha para un paso");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -351,6 +462,7 @@ static void *check_guest(void *arg)
             handle = -1;
             owned = 0;
             armed = 0;
+            left_centered = 0;
             wait_us(250000);
             continue;
         }
@@ -360,19 +472,30 @@ static void *check_guest(void *arg)
         const int ry = state[7];
         const int r3 = (state[0] & 0x04) != 0;
         const float radians = stick_turn(rx);
+        const int lx = state[4];
+        const int ly = state[5];
+        const int step = left_centered && lx >= 208 && ly >= 80 && ly <= 176;
+        if (lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160) left_centered = 1;
+        else if (step) left_centered = 0;
         const int single = r3 && !r3_was_down && radians == 0.0f && temp_fd < 0;
         r3_was_down = r3;
         if ((state[4] | state[5] | rx | ry) == 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando sin datos");
             armed = 0;
+            left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
+        } else if (step && !r3 && radians == 0.0f && temp_fd < 0) {
+            start_report();
+            report_text("Palanca izquierda: un paso en X (+80).\n");
+            const char *outcome = test_step();
+            finish_report(outcome);
         } else if (radians == 0.0f && !single) {
             if (temp_fd >= 0) finish_turn("Ashley: fin del giro de palanca");
         } else {
             /* R3 conserva el giro unico de 45 grados si se pulsa en el centro. */
             const char *error = NULL;
-            if (temp_fd < 0) error = begin_turn();
+            if (temp_fd < 0) error = begin_gesture();
             if (!error) error = turn_step(single ? 0.78539816f : radians, single);
             if (error || single) {
                 finish_turn(error ? error : "R3: giro de 45 grados confirmado");
@@ -396,10 +519,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.09 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.10 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.09 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.10 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
