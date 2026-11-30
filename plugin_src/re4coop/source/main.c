@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - palanca derecha del invitado para Ashley";
+attr_public const char *g_pluginDesc = "RE4 coop - giro continuo de Ashley con el mando 2";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000008;
+attr_public uint32_t g_pluginVersion = 0x00000009;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -100,10 +100,10 @@ static int open_guest(int *owned)
     return -1;
 }
 
-/* Medición puntual para CUSA04885 01.01. Solo guarda resultados de personajes. */
-#define REPORT "/data/GoldHEN/re4coop_v008.txt"
+/* Informes de giro para CUSA04885 01.01. */
+#define REPORT "/data/GoldHEN/re4coop_v009.txt"
 #define PENDING REPORT ".part"
-#define SCRATCH "/data/GoldHEN/re4coop_v008.tmp"
+#define SCRATCH "/data/GoldHEN/re4coop_v009.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
@@ -208,7 +208,7 @@ static int mapped_game(void)
     return base == 0x400000;
 }
 
-/* Se resuelven las ranuras de nuevo en cada pulsación y antes de escribir. */
+/* Comprobar la identidad en las ranuras de la partida. */
 static uintptr_t actor_in_slot(uintptr_t slot, uintptr_t expected)
 {
     uintptr_t object, type;
@@ -217,48 +217,49 @@ static uintptr_t actor_in_slot(uintptr_t slot, uintptr_t expected)
     return object;
 }
 
-typedef enum { TURN_NONE, TURN_R3, TURN_LEFT, TURN_RIGHT } TurnInput;
+/* El descriptor y los dos personajes pertenecen a un solo gesto del invitado. */
+static uintptr_t leon_slot;
+static uintptr_t leon;
+static uintptr_t ashley;
+static unsigned confirmed_steps;
+static unsigned angle_changes;
 
-/* Una orden por gesto. Tras conectar o soltar, esperar al centro antes de armar. */
-static TurnInput guest_turn_input(int *armed)
+static const char *begin_turn(void)
 {
-    const unsigned char *state = (const unsigned char *)pad_state;
-    const int rx = state[6];
-    const int ry = state[7];
-    const int r3 = (state[0] & 0x04) != 0;
-    const int level = ry >= 96 && ry <= 160;
-    if (!r3 && level && rx >= 96 && rx <= 160) {
-        *armed = 1;
-        return TURN_NONE;
-    }
-    if (!*armed) return TURN_NONE;
-    TurnInput input = TURN_NONE;
-    if (r3) input = TURN_R3;
-    else if (level && rx <= 48) input = TURN_LEFT;
-    else if (level && rx >= 208) input = TURN_RIGHT;
-    if (input != TURN_NONE) *armed = 0;
-    return input;
-}
-
-static const char *turn_ashley(TurnInput input)
-{
+    confirmed_steps = 0;
+    angle_changes = 0;
     if (!mapped_game()) return "Juego sin confirmar";
-    uintptr_t leon_slot = 0xea5b10u;
-    uintptr_t leon = actor_in_slot(leon_slot, LEON_CLASS);
+    temp_fd = file_open(SCRATCH, 0x602, 0600);
+    if (temp_fd < 0) return "No se pudo abrir el auxiliar";
+    if (unlink_file(SCRATCH) != 0) return "Auxiliar de lectura bloqueado";
+    static const uint64_t marker = 0x524534u;
+    uint64_t copy = 0;
+    if (!snapshot((uintptr_t)&marker, &copy, sizeof(copy)) || copy != marker)
+        return "Fallo al comprobar la lectura";
+
+    leon_slot = 0xea5b10u;
+    leon = actor_in_slot(leon_slot, LEON_CLASS);
     if (!leon) {
         leon_slot = 0xd58ee0u;
         leon = actor_in_slot(leon_slot, LEON_CLASS);
     }
     if (!leon) return "Leon sin confirmar";
-    uintptr_t ashley = actor_in_slot(ASH_SLOT, ASH_CLASS);
+    ashley = actor_in_slot(ASH_SLOT, ASH_CLASS);
     if (!ashley || ashley == leon) return "Ashley sin confirmar";
+    return NULL;
+}
+
+static const char *turn_step(float radians, int single)
+{
+    if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley)
+        return "Cambio de escena; suelta la palanca";
     float angle;
     const uintptr_t yaw = ashley + ASH_YAW;
     const float pi = 3.14159265f;
     if (!snapshot(yaw, &angle, sizeof(angle)) || !(angle >= -2*pi && angle <= 2*pi))
         return "Angulo de Ashley sin confirmar";
 
-    float next = angle + (input == TURN_LEFT ? -pi / 4 : pi / 4);
+    float next = angle + radians;
     if (next > pi) next -= 2*pi;
     if (next < -pi) next += 2*pi;
     /* Los snapshots ocupan el inicio del auxiliar. Reservar otra zona para el giro. */
@@ -268,8 +269,14 @@ static const char *turn_ashley(TurnInput input)
     float current;
     if (actor_in_slot(leon_slot, LEON_CLASS) != leon ||
         actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
-        !snapshot(yaw, &current, sizeof(current)) || current != angle || should_stop())
-        return "La escena o el angulo cambio; giro omitido";
+        !snapshot(yaw, &current, sizeof(current)) || should_stop())
+        return "Cambio de escena; suelta la palanca";
+    if (current != angle) {
+        /* El juego ha girado a Ashley entre lecturas. La siguiente muestra parte
+           del nuevo ángulo y solo se usa si sigue siendo la misma Ashley. */
+        if (!single && ++angle_changes < 5) return NULL;
+        return "El juego cambio el angulo; suelta la palanca";
+    }
 
     /* Un solo cambio en el campo de giro documentado; se usa la copia de libkernel
        para que un destino ya inaccesible devuelva un error durante la transferencia. */
@@ -278,94 +285,107 @@ static const char *turn_ashley(TurnInput input)
     if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
         !snapshot(yaw, &current, sizeof(current)) || current != next)
         return "Giro enviado; lectura inmediata distinta";
-    wait_us(200000);
-    if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
-        !snapshot(yaw, &current, sizeof(current))) return "Giro leido; escena cambio";
-    float delta = current - next;
-    if (delta > pi) delta -= 2*pi;
-    if (delta < -pi) delta += 2*pi;
-    return delta >= -0.05f && delta <= 0.05f
-        ? "Ashley: giro mantenido 0.2 s" : "Ashley: el angulo volvio a cambiar";
+    if (confirmed_steps < UINT32_MAX) ++confirmed_steps;
+    angle_changes = 0;
+    return NULL;
 }
 
-static const char *capture(TurnInput input)
+static void finish_turn(const char *result)
 {
-    temp_fd = file_open(SCRATCH, 0x602, 0600);
-    if (temp_fd < 0) return "No se pudo abrir el auxiliar de lectura";
-    const char *result;
-    if (unlink_file(SCRATCH) != 0) {
-        result = "Auxiliar de lectura bloqueado";
-    } else {
-        static const uint64_t marker = 0x524534u;
-        uint64_t copy = 0;
-        if (snapshot((uintptr_t)&marker, &copy, sizeof(copy)) && copy == marker)
-            result = turn_ashley(input);
-        else
-            result = "Fallo al copiar datos al auxiliar";
+    if (temp_fd >= 0) {
+        file_close(temp_fd);
+        temp_fd = -1;
     }
-    file_close(temp_fd);
-    temp_fd = -1;
-    return result;
+    report_len = 0;
+    overflow = 0;
+    screen[0] = 0;
+    screen_add(result);
+    report_text("RE4COOP v0.09 | Campana\n");
+    report_text(screen);
+    report_text("\nPasos de giro confirmados: ");
+    static char digits[11];
+    size_t end = sizeof(digits) - 1;
+    unsigned n = confirmed_steps;
+    do {
+        digits[--end] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    report_text(digits + end);
+    report_text("\n");
+    screen_add(save_report() ? " | log OK" : " | log no guardado");
+    NotifyStatic(TEX_ICON_SYSTEM, screen);
+}
+
+/* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
+static float stick_turn(int rx)
+{
+    const int dead = 26;
+    const float max_step = 0.05235988f;
+    int deflection = rx - 128;
+    if (deflection > dead) return max_step * (deflection - dead) / (127 - dead);
+    if (deflection < -dead) return max_step * (deflection + dead) / (128 - dead);
+    return 0.0f;
 }
 
 static void *check_guest(void *arg)
 {
     (void)arg;
-    unsigned samples = 0;
-    int ready = 0;
-    int owned = 0;
     int handle = -1;
+    int owned = 0;
+    int ready = 0;
     int armed = 0;
-    int prompted = 0;
-    const char *result = "v0.08 - No encontre el mando del invitado";
-    /* Reintentar mientras el juego inicia sus servicios o se conecta el invitado. */
-    for (unsigned tick = 0; tick < 3600 && !should_stop(); ++tick) {
-        if (handle < 0 && tick % 20 == 0) {
-            if (!ready)
-                ready = load_services();
-            if (ready)
-                handle = open_guest(&owned);
+    int r3_was_down = 0;
+    while (!should_stop()) {
+        if (handle < 0) {
+            if (!ready) ready = load_services();
+            if (ready) handle = open_guest(&owned);
+            if (handle < 0) {
+                wait_us(250000);
+                continue;
+            }
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.09 - Ashley: manten inclinada la palanca derecha del mando 2");
         }
-        if (handle >= 0) {
-            if (pad_read(handle, pad_state) != 0) {
-                if (owned)
-                    pad_close(handle);
-                handle = -1;
-                owned = 0;
+        if (pad_read(handle, pad_state) != 0) {
+            if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
+            if (owned) pad_close(handle);
+            handle = -1;
+            owned = 0;
+            armed = 0;
+            wait_us(250000);
+            continue;
+        }
+
+        const unsigned char *state = (const unsigned char *)pad_state;
+        const int rx = state[6];
+        const int ry = state[7];
+        const int r3 = (state[0] & 0x04) != 0;
+        const float radians = stick_turn(rx);
+        const int single = r3 && !r3_was_down && radians == 0.0f && temp_fd < 0;
+        r3_was_down = r3;
+        if ((state[4] | state[5] | rx | ry) == 0) {
+            if (temp_fd >= 0) finish_turn("Giro detenido: mando sin datos");
+            armed = 0;
+        } else if (!armed) {
+            if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
+        } else if (radians == 0.0f && !single) {
+            if (temp_fd >= 0) finish_turn("Ashley: fin del giro de palanca");
+        } else {
+            /* R3 conserva el giro unico de 45 grados si se pulsa en el centro. */
+            const char *error = NULL;
+            if (temp_fd < 0) error = begin_turn();
+            if (!error) error = turn_step(single ? 0.78539816f : radians, single);
+            if (error || single) {
+                finish_turn(error ? error : "R3: giro de 45 grados confirmado");
                 armed = 0;
-                prompted = 0;
-                result = "v0.08 - Se perdio la lectura del mando 2";
-            } else {
-                if (!prompted) {
-                    NotifyStatic(TEX_ICON_SYSTEM, "v0.08 - Ashley: mueve la palanca derecha del mando 2 a un lado y suelta");
-                    prompted = 1;
-                }
-                TurnInput input = guest_turn_input(&armed);
-                if (input != TURN_NONE) {
-                    ++samples;
-                    report_len = 0;
-                    overflow = 0;
-                    screen[0] = 0;
-                    report_text("RE4COOP v0.08 | Campana\n");
-                    if (input == TURN_LEFT) screen_add("Palanca izq. | ");
-                    else if (input == TURN_RIGHT) screen_add("Palanca der. | ");
-                    else screen_add("R3 | ");
-                    screen_add(capture(input));
-                    report_text(screen);
-                    report_text("\n");
-                    screen_add(save_report() ? " | log OK" : " | log no guardado");
-                    NotifyStatic(TEX_ICON_SYSTEM, screen);
-                    tick = 0;
-                }
-                result = "v0.08 - Tiempo terminado sin recibir un giro";
             }
         }
-        wait_us(50000);
+        wait_us(25000);
     }
-    if (owned && handle >= 0)
-        pad_close(handle);
-    if (!ready) result = "v0.08 - Servicios de mando no disponibles";
-    if (!should_stop() && !samples) NotifyStatic(TEX_ICON_SYSTEM, result);
+    if (temp_fd >= 0) {
+        file_close(temp_fd);
+        temp_fd = -1;
+    }
+    if (owned && handle >= 0) pad_close(handle);
     return NULL;
 }
 
@@ -376,10 +396,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.08 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.09 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.08 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.09 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
