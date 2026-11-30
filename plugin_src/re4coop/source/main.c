@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - giro y prueba de un paso de Ashley";
+attr_public const char *g_pluginDesc = "RE4 coop - giro y lectura del recorrido de Ashley";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000010;
+attr_public uint32_t g_pluginVersion = 0x00000011;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,9 +101,9 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v010.txt"
-#define PENDING REPORT ".part"
-#define SCRATCH "/data/GoldHEN/re4coop_v010.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v011.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v011_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v011.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
@@ -146,10 +146,10 @@ static void report_text(const char *s)
 }
 
 /* Conservar el ultimo informe completo si la escritura o lectura falla. */
-static int save_report(void)
+static int save_report(const char *path, const char *pending)
 {
     if (overflow || report_len == 0) return 0;
-    int fd = file_open(PENDING, 0x602, 0644);
+    int fd = file_open(pending, 0x602, 0644);
     if (fd < 0) return 0;
     size_t written = 0;
     while (written < report_len) {
@@ -170,9 +170,9 @@ static int save_report(void)
         pos += (size_t)n;
     }
 done:
-    if (file_close(fd) == 0 && pos == report_len && rename_file(PENDING, REPORT) == 0)
+    if (file_close(fd) == 0 && pos == report_len && rename_file(pending, path) == 0)
         return 1;
-    unlink_file(PENDING);
+    unlink_file(pending);
     return 0;
 }
 
@@ -296,7 +296,7 @@ static void start_report(void)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.10 | Campana\n");
+    report_text("RE4COOP v0.11 | Campana\n");
 }
 
 static void report_uint(unsigned n)
@@ -310,7 +310,7 @@ static void report_uint(unsigned n)
     report_text(digits + end);
 }
 
-static void finish_report(const char *result)
+static void finish_report(const char *result, const char *path, const char *pending)
 {
     if (temp_fd >= 0) {
         file_close(temp_fd);
@@ -320,7 +320,7 @@ static void finish_report(const char *result)
     screen_add(result);
     report_text(screen);
     report_text("\n");
-    screen_add(save_report() ? " | log OK" : " | log no guardado");
+    screen_add(save_report(path, pending) ? " | log OK" : " | log no guardado");
     NotifyStatic(TEX_ICON_SYSTEM, screen);
 }
 
@@ -330,100 +330,107 @@ static void finish_turn(const char *result)
     report_text("Pasos de giro confirmados: ");
     report_uint(confirmed_steps);
     report_text("\n");
-    finish_report(result);
+    finish_report(result, TURN_REPORT, TURN_REPORT ".part");
 }
 
-/* Las copias que aparecieron en el proyecto anterior no tenían un lugar fijo
-   documentado. Se comparan para el informe; solo se escribe en ASH_X. */
-static float before_step[0x200 / sizeof(float)];
-static float after_step[0x200 / sizeof(float)];
+/* Pares X/Z en bytes decimales del informe de v0.10. Un solo bloque por
+   muestra limita el tiempo que separa la lectura de los tres pares. */
+typedef struct { float x, z; } FloorPosition;
+typedef struct {
+    FloorPosition reference;
+    FloorPosition candidate[2];
+} PositionSample;
 
-static int close_coord(float a, float b)
+#define TRACE_SAMPLES 101
+static PositionSample trace[TRACE_SAMPLES];
+static float actor_fields[304 / sizeof(float) + 1];
+
+static const char *sample_position(PositionSample *sample)
 {
-    return a - b >= -1.5f && a - b <= 1.5f;
+    if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
+        !snapshot(ashley, actor_fields, sizeof(actor_fields)) ||
+        actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
+        actor_in_slot(leon_slot, LEON_CLASS) != leon)
+        return "Lectura interrumpida: cambio de escena o de personaje";
+
+    sample->reference = (FloorPosition){actor_fields[ASH_X / 4], actor_fields[ASH_Z / 4]};
+    sample->candidate[0] = (FloorPosition){actor_fields[164 / 4], actor_fields[172 / 4]};
+    sample->candidate[1] = (FloorPosition){actor_fields[296 / 4], actor_fields[304 / 4]};
+    if (!(sample->reference.x > -100000 && sample->reference.x < 100000 &&
+          sample->reference.z > -100000 && sample->reference.z < 100000))
+        return "Lectura interrumpida: posicion fuera de rango";
+    return NULL;
 }
 
-static void report_delta(float diff)
+static int near_position(FloorPosition a, FloorPosition b, float limit)
 {
-    if (!(diff > -200000.0f && diff < 200000.0f)) {
-        report_text("?");
-        return;
-    }
-    if (diff < 0.0f) {
-        report_text("-");
-        diff = -diff;
-    }
-    report_uint((unsigned)(diff + 0.5f));
+    float dx = a.x - b.x, dz = a.z - b.z;
+    return dx >= -limit && dx <= limit && dz >= -limit && dz <= limit;
 }
 
-static void report_copies(float x, float z)
+static void report_count(const char *label, unsigned n)
 {
-    static const unsigned gaps[] = {8, 24, 32};
-    unsigned found = 0;
-    report_text("Otras parejas que coincidieron al inicio (desplazamientos en bytes decimales):\n");
-    for (unsigned off = 8; off + 8 < sizeof(before_step); off += 4) {
-        if (off == ASH_X || !close_coord(before_step[off / 4], x)) continue;
-        for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
-            unsigned other = off + gaps[i];
-            if (other >= sizeof(before_step) || other == ASH_Z ||
-                !close_coord(before_step[other / 4], z)) continue;
-            if (++found > 12) continue;
-            report_text("X+"); report_uint(off);
-            report_text(" Z+"); report_uint(other);
-            report_text(" cambio X a 0.2 s: ");
-            report_delta(after_step[off / 4] - before_step[off / 4]);
-            report_text("\n");
+    report_text(label);
+    report_uint(n);
+    report_text("\n");
+}
+
+static const char *compare_walk(void)
+{
+    unsigned moving = 0;
+    unsigned matches[2] = {0, 0};
+    unsigned lagging[2] = {0, 0};
+    FloorPosition anchor = trace[0].reference;
+    FloorPosition low = anchor, high = anchor;
+    for (unsigned i = 1; i < TRACE_SAMPLES; ++i) {
+        FloorPosition ref = trace[i].reference;
+        FloorPosition prev = trace[i-1].reference;
+        if (!near_position(ref, prev, 2500))
+            return "Medicion inconclusa: salto grande de posicion";
+        if (ref.x < low.x) low.x = ref.x;
+        if (ref.x > high.x) high.x = ref.x;
+        if (ref.z < low.z) low.z = ref.z;
+        if (ref.z > high.z) high.z = ref.z;
+        if (near_position(ref, anchor, 4.0f)) continue;
+        anchor = ref;
+        ++moving;
+        for (unsigned c = 0; c < 2; ++c) {
+            FloorPosition value = trace[i].candidate[c];
+            if (near_position(value, ref, 1.5f))
+                ++matches[c];
+            else if (!near_position(ref, prev, 3.0f) && near_position(value, prev, 1.5f))
+                ++lagging[c];
         }
     }
-    report_text("Total de coincidencias: "); report_uint(found); report_text("\n");
+    report_count("Recorrido X (amplitud redondeada): ", (unsigned)(high.x-low.x+0.5f));
+    report_count("Recorrido Z (amplitud redondeada): ", (unsigned)(high.z-low.z+0.5f));
+    report_count("Muestras en movimiento: ", moving);
+    report_count("A (164/172), coincide ahora: ", matches[0]);
+    report_count("A, solo coincide con la muestra anterior: ", lagging[0]);
+    report_count("B (296/304), coincide ahora: ", matches[1]);
+    report_count("B, solo coincide con la muestra anterior: ", lagging[1]);
+    if (moving < 5 || near_position(low, high, 40.0f))
+        return "Poco recorrido de Ashley; medicion inconclusa";
+    int a_tracks = 10 * matches[0] >= 9 * moving;
+    int b_tracks = 10 * matches[1] >= 9 * moving;
+    if (a_tracks && b_tracks) return "A y B siguen la posicion de Ashley";
+    if (a_tracks) return "A sigue la posicion; B por debajo del umbral";
+    if (b_tracks) return "B sigue la posicion; A por debajo del umbral";
+    return "Ninguna sigue al 90 por ciento; ver recuentos";
 }
 
-static int same_pair(void)
-{
-    return actor_in_slot(leon_slot, LEON_CLASS) == leon &&
-           actor_in_slot(ASH_SLOT, ASH_CLASS) == ashley;
-}
-
-static const char *test_step(void)
+static const char *trace_walk(void)
 {
     const char *error = begin_gesture();
     if (error) return error;
-    const int have_before = snapshot(ashley, before_step, sizeof(before_step));
-    const uintptr_t location = ashley + ASH_X;
-    float x, z, current;
-    if (!same_pair() || !snapshot(location, &x, sizeof(x)) ||
-        !snapshot(ashley + ASH_Z, &z, sizeof(z)) ||
-        !(x > -100000.0f && x < 99920.0f && z > -100000.0f && z < 100000.0f))
-        return "Paso omitido: posicion sin confirmar";
-
-    /* Un gesto solicita un solo cambio horizontal en el eje X del escenario. */
-    const float target = x + 80.0f;
-    const int64_t stage = 4096;
-    if (file_write_at(temp_fd, &target, sizeof(target), stage) != (long)sizeof(target))
-        return "No se pudo preparar el paso";
-    float current_z;
-    if (!same_pair() || !snapshot(location, &current, sizeof(current)) || current != x ||
-        !snapshot(ashley + ASH_Z, &current_z, sizeof(current_z)) || current_z != z ||
-        should_stop()) return "Paso omitido: Ashley o la escena cambio";
-    if (file_read_at(temp_fd, (void *)location, sizeof(target), stage) != (long)sizeof(target))
-        return "La consola no completo el paso";
-    if (!same_pair() || !snapshot(location, &current, sizeof(current)))
-        return "Paso enviado; lectura inmediata no disponible";
-    report_text("Cambio X inmediato (unidades redondeadas): ");
-    report_delta(current - x); report_text("\n");
-
-    if (wait_us(200000) != 0 || should_stop() || !same_pair() ||
-        !snapshot(location, &current, sizeof(current)) ||
-        !(current > -100000.0f && current < 100000.0f))
-        return "Paso enviado; segunda lectura no disponible";
-    report_text("Cambio X a 0.2 s: "); report_delta(current - x); report_text("\n");
-    if (have_before && close_coord(before_step[ASH_X / 4], x) &&
-        close_coord(before_step[ASH_Z / 4], z) &&
-        snapshot(ashley, after_step, sizeof(after_step)) && same_pair())
-        report_copies(x, z);
-    if (close_coord(current, target)) return "Ashley: posicion mantenida 0.2 s";
-    if (close_coord(current, x)) return "Ashley: posicion de inicio a los 0.2 s";
-    return "Ashley: posicion intermedia o distinta a los 0.2 s";
+    NotifyStatic(TEX_ICON_SYSTEM, "v0.11 - Ahora camina con Leon y cambia de direccion");
+    for (unsigned i = 0; i < TRACE_SAMPLES; ++i) {
+        if (i && wait_us(50000) != 0) return "Medicion interrumpida: temporizador";
+        if (should_stop()) return "Medicion interrumpida";
+        error = sample_position(&trace[i]);
+        if (error) return error;
+    }
+    return compare_walk();
 }
 
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
@@ -454,7 +461,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.10 - Ashley: palanca izquierda a la derecha para un paso");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.11 - Ashley: palanca izquierda a la derecha para medir a Ashley");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -474,9 +481,9 @@ static void *check_guest(void *arg)
         const float radians = stick_turn(rx);
         const int lx = state[4];
         const int ly = state[5];
-        const int step = left_centered && lx >= 208 && ly >= 80 && ly <= 176;
+        const int trace_requested = left_centered && lx >= 208 && ly >= 80 && ly <= 176;
         if (lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160) left_centered = 1;
-        else if (step) left_centered = 0;
+        else if (trace_requested) left_centered = 0;
         const int single = r3 && !r3_was_down && radians == 0.0f && temp_fd < 0;
         r3_was_down = r3;
         if ((state[4] | state[5] | rx | ry) == 0) {
@@ -485,11 +492,12 @@ static void *check_guest(void *arg)
             left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
-        } else if (step && !r3 && radians == 0.0f && temp_fd < 0) {
+        } else if (trace_requested && !r3 && radians == 0.0f && temp_fd < 0) {
             start_report();
-            report_text("Palanca izquierda: un paso en X (+80).\n");
-            const char *outcome = test_step();
-            finish_report(outcome);
+            report_text("Marcha natural de Ashley, solo lectura.\n");
+            const char *outcome = trace_walk();
+            if (!should_stop()) finish_report(outcome, REPORT, REPORT ".part");
+            armed = 0;
         } else if (radians == 0.0f && !single) {
             if (temp_fd >= 0) finish_turn("Ashley: fin del giro de palanca");
         } else {
@@ -519,10 +527,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.10 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.11 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.10 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.11 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
