@@ -5,7 +5,7 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - lectura del modelo en Mercenarios";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000017;
+attr_public uint32_t g_pluginVersion = 0x00000018;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,18 +101,21 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v017.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v017_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v017_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v017.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v018.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v018_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v018_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v018.tmp"
+#define KRAUSER_CLASS 0xd28410u
+#define ACTOR_SLOT_A 0xea5b10u
+#define ACTOR_SLOT_B 0xd58ee0u
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v017_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v017_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v017_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v017_deslizamiento.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v018_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v018_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v018_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v018_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -233,7 +236,7 @@ static uintptr_t ashley;
 static unsigned confirmed_steps;
 static unsigned angle_changes;
 
-static const char *begin_player_read(void)
+static const char *begin_read_session(void)
 {
     confirmed_steps = 0;
     angle_changes = 0;
@@ -246,10 +249,17 @@ static const char *begin_player_read(void)
     if (!snapshot((uintptr_t)&marker, &copy, sizeof(copy)) || copy != marker)
         return "Fallo al comprobar la lectura";
 
-    leon_slot = 0xea5b10u;
+    return NULL;
+}
+
+static const char *begin_player_read(void)
+{
+    const char *error = begin_read_session();
+    if (error) return error;
+    leon_slot = ACTOR_SLOT_A;
     leon = actor_in_slot(leon_slot, LEON_CLASS);
     if (!leon) {
-        leon_slot = 0xd58ee0u;
+        leon_slot = ACTOR_SLOT_B;
         leon = actor_in_slot(leon_slot, LEON_CLASS);
     }
     if (!leon) return "Jugador principal sin confirmar";
@@ -310,7 +320,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.17 | ");
+    report_text("RE4COOP v0.18 | ");
     report_text(title); report_text("\n");
 }
 
@@ -342,19 +352,26 @@ static int possible_address(uint64_t value)
     return 0;
 }
 
-static const char *read_model_sample(ModelSample *sample)
+typedef struct {
+    uintptr_t slot, object, type;
+    uint32_t label;
+    int has_model;
+    ModelSample first;
+} ModelCandidate;
+
+static const char *read_model_sample(const ModelCandidate *c, ModelSample *sample)
 {
     const uintptr_t catalog = 0xe8f6f8u;
     uintptr_t type, first_card;
     uint32_t layout[2];
-    if (actor_in_slot(leon_slot, LEON_CLASS) != leon) return "Cambio de jugador";
+    if (actor_in_slot(c->slot, c->type) != c->object) return "Cambio de jugador";
     if (!snapshot(catalog, &type, sizeof(type)) || type != 0xd25c58u ||
         !snapshot(catalog + 8, &first_card, sizeof(first_card)) || !actor_pointer(first_card) ||
         !snapshot(catalog + 16, layout, sizeof(layout)) || !layout[0] ||
         layout[0] > 2000 || layout[1] != 424) return "Catalogo sin confirmar";
 
     uintptr_t live, card, data;
-    if (!snapshot(leon + 0x920, &live, sizeof(live)) || !actor_pointer(live) ||
+    if (!snapshot(c->object + 0x920, &live, sizeof(live)) || !actor_pointer(live) ||
         !snapshot(live + 0x48, &card, sizeof(card)) || card < first_card)
         return "Ficha del jugador sin confirmar";
     const uintptr_t delta = card - first_card;
@@ -384,8 +401,8 @@ static const char *read_model_sample(ModelSample *sample)
     uintptr_t check;
     if (!snapshot(card + 0x18, &check, sizeof(check)) || check != data ||
         !snapshot(live + 0x48, &check, sizeof(check)) || check != card ||
-        !snapshot(leon + 0x920, &check, sizeof(check)) || check != live ||
-        actor_in_slot(leon_slot, LEON_CLASS) != leon) return "El modelo cambio durante la lectura";
+        !snapshot(c->object + 0x920, &check, sizeof(check)) || check != live ||
+        actor_in_slot(c->slot, c->type) != c->object) return "El modelo cambio durante la lectura";
     sample->live_model = live;
     sample->card = card;
     sample->data = data;
@@ -393,26 +410,115 @@ static const char *read_model_sample(ModelSample *sample)
     return NULL;
 }
 
+/* Dos referencias de campana y ocho celdas a cada lado (pasos de 8 bytes).
+   Cada referencia es solo una pista; no se exportan direcciones de la partida. */
+enum { SLOT_RADIUS = 8, MAX_MODEL_CANDIDATES = 2 * (1 + 2 * SLOT_RADIUS) };
+static ModelCandidate model_candidates[MAX_MODEL_CANDIDATES];
+
+static const char *inspect_model_slot(uintptr_t slot, int primary, unsigned *count)
+{
+    uintptr_t obj, type;
+    if (!snapshot(slot, &obj, sizeof(obj))) return "referencia ilegible";
+    if (!obj) return "vacia";
+    if (!actor_pointer(obj)) return "valor fuera del rango o alineacion esperados";
+    if (!snapshot(obj, &type, sizeof(type))) return "tipo ilegible";
+    if (type != LEON_CLASS && type != KRAUSER_CLASS) {
+        if (primary && type >= 0x400000u) {
+            for (unsigned i = 0; i < game.count; ++i) {
+                const Segment *seg = &game.seg[i];
+                if (type >= seg->address && type - seg->address < seg->size) {
+                    report_text("tipo dentro del juego, desplazamiento decimal ");
+                    report_uint((unsigned)(type - 0x400000u));
+                    report_text(" | ");
+                    break;
+                }
+            }
+        }
+        return "otro tipo";
+    }
+    if (actor_in_slot(slot, type) != obj) return "cambio durante la lectura";
+    for (unsigned i = 0; i < *count; ++i)
+        if (model_candidates[i].object == obj) return "misma candidata que otra referencia";
+    if (*count >= MAX_MODEL_CANDIDATES) return "lista llena";
+    ModelCandidate *c = &model_candidates[*count];
+    *c = (ModelCandidate){.slot=slot, .object=obj, .type=type, .label=*count + 1};
+    ++*count;
+    report_text("candidata "); report_uint(c->label);
+    report_text(" en referencia del juego +"); report_uint((unsigned)(slot - 0x400000u));
+    report_text(type == KRAUSER_CLASS ? " tipo cPlKlauser | " : " tipo de jugador comun | ");
+    return "reconocida";
+}
+
+static unsigned locate_model_candidates(void)
+{
+    static const uintptr_t slots[] = {ACTOR_SLOT_A, ACTOR_SLOT_B};
+    unsigned count = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        report_text(i ? "Referencia B: " : "Referencia A: ");
+        const char *status = inspect_model_slot(slots[i], 1, &count);
+        report_text(status); report_text("\n");
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        for (int off = -SLOT_RADIUS; off <= SLOT_RADIUS && !should_stop(); ++off) {
+            if (!off) continue;
+            unsigned before = count;
+            inspect_model_slot((uintptr_t)((intptr_t)slots[i] + 8 * off), 0, &count);
+            if (count != before) report_text("referencia vecina\n");
+        }
+    }
+    report_text("Candidatas distintas: "); report_uint(count); report_text("\n");
+    return count;
+}
+
+static void report_value(float value);
+
+static int sample_candidate(ModelCandidate *c, unsigned round)
+{
+    report_text("Muestra "); report_uint(round); report_text(" candidata "); report_uint(c->label);
+    float x, z;
+    if (actor_in_slot(c->slot, c->type) != c->object ||
+        !snapshot(c->object + ASH_X, &x, sizeof(x)) || !snapshot(c->object + ASH_Z, &z, sizeof(z)) ||
+        actor_in_slot(c->slot, c->type) != c->object) {
+        report_text(" | referencia o posicion no disponible\n");
+        return 0;
+    }
+    report_text(" | X,Z en centesimas: "); report_value(x); report_text(","); report_value(z);
+    ModelSample m;
+    const char *error = read_model_sample(c, &m);
+    if (error) { report_text(" | "); report_text(error); report_text("\n"); return 0; }
+    if (c->has_model && (m.live_model != c->first.live_model || m.card != c->first.card ||
+        m.data != c->first.data || m.index != c->first.index))
+        report_text(" | enlaces distintos de la primera lectura completa");
+    if (!c->has_model) { c->first = m; c->has_model = 1; }
+    report_text(" | ficha,partes,huellas: "); report_uint(m.index);
+    report_text(","); report_uint(m.parts);
+    for (unsigned j = 0; j < 3; ++j) { report_text(","); report_uint(m.signature[j]); }
+    report_text("\n");
+    return 1;
+}
+
 static const char *record_model(void)
 {
-    const char *error = begin_player_read();
+    const char *error = begin_read_session();
     if (error) return error;
-    static ModelSample samples[3];
-    report_text("Muestra,ficha,partes,huella_0,huella_32,huella_64\n");
-    for (unsigned i = 0; i < 3; ++i) {
-        if (should_stop() || (i && wait_us(100000) != 0)) return "Lectura interrumpida";
-        ModelSample *s = &samples[i];
-        error = read_model_sample(s);
-        if (error) return error;
-        if (i && (s->live_model != samples[0].live_model || s->card != samples[0].card ||
-                  s->data != samples[0].data || s->index != samples[0].index))
-            return "Cambio de modelo entre muestras";
-        report_uint(i + 1); report_text(","); report_uint(s->index);
-        report_text(","); report_uint(s->parts);
-        for (unsigned j = 0; j < 3; ++j) { report_text(","); report_uint(s->signature[j]); }
-        report_text("\n");
+    unsigned count = locate_model_candidates();
+    if (!count) {
+        if (should_stop() || wait_us(250000) != 0) return "Lectura interrumpida";
+        report_text("Segunda comprobacion de referencias\n");
+        count = locate_model_candidates();
+        if (!count) return "Sin candidatas en las referencias observadas";
     }
-    return "Lectura del modelo completa";
+    unsigned complete = 0;
+    for (unsigned round = 1; round <= 3; ++round) {
+        if (round == 2) NotifyStatic(TEX_ICON_SYSTEM, "Ahora camina unos pasos con el mando 1");
+        if (round > 1 && wait_us(1000000) != 0) return "Lectura interrumpida";
+        for (unsigned i = 0; i < count; ++i) {
+            if (should_stop()) return "Lectura interrumpida";
+            complete += (unsigned)sample_candidate(&model_candidates[i], round);
+        }
+    }
+    if (!complete) return "Referencias medidas; modelo pendiente";
+    return "Fin de la captura del modelo";
 }
 
 static void finish_report(const char *result, const char *path, const char *pending)
@@ -911,7 +1017,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.17 - Mercenarios: con Krauser en pantalla, usa R1 + L3 en el mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.18 - Mercenarios: con Krauser en pantalla, usa R1 + L3 en el mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -982,7 +1088,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v017_parcial.txt\n");
+                report_text("Destino: re4coop_v018_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1015,10 +1121,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.17 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.18 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.17 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.18 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
