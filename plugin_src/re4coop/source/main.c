@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - deslizamiento de Ashley en dos ejes";
+attr_public const char *g_pluginDesc = "RE4 coop - Ashley y Leon con dos mandos";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000015;
+attr_public uint32_t g_pluginVersion = 0x00000016;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,16 +101,16 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v015.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v015_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v015_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v015.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v016.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v016_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v016_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v016.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define STEP_REPORT "/data/GoldHEN/re4coop_v015_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v015_deslizamiento.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v016_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v016_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -301,7 +301,7 @@ static void start_report(void)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.15 | Campana\n");
+    report_text("RE4COOP v0.16 | Campana\n");
 }
 
 static void report_uint(unsigned n)
@@ -507,12 +507,17 @@ static void report_position(FloorPosition p)
 
 /* Cada orden cambia una sola coordenada de A. Las muestras vuelven a
    validar los dos personajes y conservan el otro eje para comparar. */
-static int resting_sample(const PositionSample *s, const PositionSample *base)
+/* En el paso puntual Leon sigue quieto. En el deslizamiento puede caminar.
+   2500 por eje es el umbral de salto que ya usa la captura de marcha. */
+#define LEON_STILL 0.5f
+#define LEON_WALK_DELTA 2500.0f
+
+static int resting_sample(const PositionSample *s, const PositionSample *base, float leon_delta)
 {
     return near_position(s->reference, s->candidate[0], 1.5f) &&
            near_position(s->reference, s->candidate[1], 1.5f) &&
            near_position(s->reference, base->reference, 0.5f) &&
-           near_position(s->player, base->player, 0.5f) &&
+           near_position(s->player, base->player, leon_delta) &&
            near_position(s->candidate[0], base->candidate[0], 0.5f) &&
            near_position(s->candidate[1], base->candidate[1], 0.5f);
 }
@@ -524,19 +529,19 @@ static void report_step_row(unsigned wait_ms, const PositionSample *s)
     report_position(s->candidate[1]); report_position(s->player); report_text("\n");
 }
 
-static const char *prepare_position_gesture(PositionSample *base)
+static const char *prepare_position_gesture(PositionSample *base, float leon_delta)
 {
     const char *error = begin_gesture();
     if (error) return error;
     PositionSample check;
     error = sample_position(base);
     if (error) return error;
-    if (!resting_sample(base, base)) return "Paso omitido: A, B y la referencia difieren";
+    if (!resting_sample(base, base, leon_delta)) return "Paso omitido: A, B y la referencia difieren";
     for (unsigned n = 0; n < 3; ++n) {
         if (should_stop() || wait_us(50000) != 0) return "Preparacion interrumpida";
         error = sample_position(&check);
         if (error) return error;
-        if (!resting_sample(&check, base)) return "Paso omitido: los personajes se estan moviendo";
+        if (!resting_sample(&check, base, leon_delta)) return "Paso omitido: posiciones inestables al empezar";
     }
     *base = check;
     return NULL;
@@ -549,7 +554,8 @@ static float coordinate(FloorPosition p, FloorAxis axis)
     return axis == AXIS_X ? p.x : p.z;
 }
 
-static const char *set_ashley_coordinate(const PositionSample *before, FloorAxis axis, float target)
+static const char *set_ashley_coordinate(const PositionSample *before, FloorAxis axis, float target,
+                                         float leon_delta)
 {
     if (!(target > -100000.0f && target < 100000.0f)) return "Destino fuera de rango";
     const int64_t stage = 4096;
@@ -558,7 +564,7 @@ static const char *set_ashley_coordinate(const PositionSample *before, FloorAxis
     PositionSample check;
     const char *error = sample_position(&check);
     if (error) return error;
-    if (!resting_sample(&check, before) || should_stop() ||
+    if (!resting_sample(&check, before, leon_delta) || should_stop() ||
         coordinate(check.candidate[0], axis) != coordinate(before->candidate[0], axis))
         return "Paso omitido: cambio antes de la orden";
     const uintptr_t field = ashley + (axis == AXIS_X ? CANDIDATE_A_X : CANDIDATE_A_Z);
@@ -570,14 +576,14 @@ static const char *set_ashley_coordinate(const PositionSample *before, FloorAxis
 static const char *try_candidate_step(void)
 {
     PositionSample base, check;
-    const char *error = prepare_position_gesture(&base);
+    const char *error = prepare_position_gesture(&base, LEON_STILL);
     if (error) return error;
     const float target = base.candidate[0].x + 80.0f;
     report_text("Base; coordenadas en centesimas. La espera indicada es nominal.\n");
     report_text("espera_ms,AX,AZ,refX,refZ,BX,BZ,LeonX,LeonZ\n");
     report_step_row(0, &base);
     report_text("Orden unica: X de A +80. Lecturas posteriores:\n");
-    error = set_ashley_coordinate(&base, AXIS_X, target);
+    error = set_ashley_coordinate(&base, AXIS_X, target, LEON_STILL);
     if (error) return error;
     static const unsigned at_ms[] = {0, 20, 50, 100, 200, 500};
     int seen_a = 0, seen_ref = 0;
@@ -630,21 +636,20 @@ static void report_slide_input(const char *label, const unsigned char *pad)
     report_text("\n");
 }
 
-static int slide_at_target(const PositionSample *s, const PositionSample *base, FloorPosition expected)
+static int slide_at_target(const PositionSample *s, FloorPosition expected)
 {
     return near_position(s->candidate[0], expected, 0.5f) &&
            near_position(s->reference, expected, 1.5f) &&
-           near_position(s->candidate[1], expected, 1.5f) &&
-           near_position(s->player, base->player, 0.5f);
+           near_position(s->candidate[1], expected, 1.5f);
 }
 
 static const char *slide_ashley(int handle, SlideDirection direction)
 {
     PositionSample base, current;
-    const char *error = prepare_position_gesture(&base);
+    const char *error = prepare_position_gesture(&base, LEON_WALK_DELTA);
     if (error) return error;
     current = base;
-    unsigned sent = 0, confirmed = 0;
+    unsigned sent = 0, confirmed = 0, moving_together = 0;
     const FloorAxis axis = (direction == SLIDE_UP || direction == SLIDE_DOWN) ? AXIS_Z : AXIS_X;
     const float step = axis == AXIS_Z ? 4.0f : 8.0f;
     const unsigned limit = axis == AXIS_Z ? 64 : 32;
@@ -672,37 +677,50 @@ static const char *slide_ashley(int handle, SlideDirection direction)
         FloorPosition expected = base.candidate[0];
         if (axis == AXIS_Z) expected.z = target;
         else expected.x = target;
-        error = set_ashley_coordinate(&current, axis, target);
+        const FloorPosition leon_before = current.player;
+        error = set_ashley_coordinate(&current, axis, target, LEON_WALK_DELTA);
         if (error) { stop = error; break; }
         ++sent;
         error = sample_position(&current);
         if (error) return error;
         report_text("inmediata,"); report_uint(sent); report_text(",");
         report_step_row(0, &current);
+        if (!near_position(current.player, leon_before, LEON_WALK_DELTA)) {
+            stop = "Salto de posicion de Leon";
+            break;
+        }
         if (coordinate(current.candidate[0], axis) != target) {
             stop = "El juego cambio la coordenada inmediata";
             break;
         }
         /* No se envia el incremento siguiente hasta verlo en las tres lecturas. */
+        stop = "Las posiciones no confirmaron el ultimo incremento";
         for (unsigned attempt = 1; attempt <= 3; ++attempt) {
             if (should_stop() || wait_us(25000) != 0) return "Medicion interrumpida";
             error = sample_position(&current);
             if (error) return error;
             report_text("lectura,"); report_uint(sent); report_text(",");
             report_step_row(attempt * 25, &current);
-            if (slide_at_target(&current, &base, expected)) { ++confirmed; break; }
+            if (!near_position(current.player, leon_before, LEON_WALK_DELTA)) {
+                stop = "Salto de posicion de Leon";
+                break;
+            }
+            if (slide_at_target(&current, expected)) {
+                ++confirmed;
+                if (!near_position(current.player, leon_before, 1.5f)) ++moving_together;
+                break;
+            }
         }
-        if (confirmed != sent) {
-            stop = "Las posiciones no confirmaron el ultimo incremento";
-            break;
-        }
+        if (confirmed != sent) break;
+        stop = "Limite corto del gesto alcanzado";
     }
     report_count("Incrementos enviados: ", sent);
     report_count("Incrementos confirmados: ", confirmed);
+    report_count("Incrementos con desplazamiento de Leon en el mismo intervalo: ", moving_together);
     report_text("Fin de las ordenes: "); report_text(stop); report_text("\n");
     if (sent) {
-        static const unsigned after_ms[] = {0, 100, 500};
-        for (unsigned i = 0; i < 3; ++i) {
+        static const unsigned after_ms[] = {0, 100, 250, 500, 750, 1000, 1250, 1500, 1750, 2000};
+        for (unsigned i = 0; i < sizeof(after_ms) / sizeof(after_ms[0]); ++i) {
             if (should_stop() || (i && wait_us(1000u * (after_ms[i] - after_ms[i-1])) != 0))
                 return "Observacion final interrumpida";
             error = sample_position(&current);
@@ -792,7 +810,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.15 - Ashley: manten R1 e inclina la palanca izquierda hacia arriba");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.16 - Dos mandos: camina con Leon y desliza a Ashley con R1 y la palanca izquierda");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -845,7 +863,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v015_parcial.txt\n");
+                report_text("Destino: re4coop_v016_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -878,10 +896,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.15 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.16 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.15 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.16 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
