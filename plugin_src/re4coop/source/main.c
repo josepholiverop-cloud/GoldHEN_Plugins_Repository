@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - lectura del modelo en Mercenarios";
+attr_public const char *g_pluginDesc = "RE4 coop - marcha de Krauser en Mercenarios";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000018;
+attr_public uint32_t g_pluginVersion = 0x00000019;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v018.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v018_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v018_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v018.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v019.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v019_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v019_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v019.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,10 +112,10 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v018_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v018_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v018_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v018_deslizamiento.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v019_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v019_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v019_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v019_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -320,7 +320,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.18 | ");
+    report_text("RE4COOP v0.19 | ");
     report_text(title); report_text("\n");
 }
 
@@ -497,7 +497,9 @@ static int sample_candidate(ModelCandidate *c, unsigned round)
     return 1;
 }
 
-static const char *record_model(void)
+static const char *trace_krauser(ModelCandidate *candidate);
+
+static const char *record_model(int krauser)
 {
     const char *error = begin_read_session();
     if (error) return error;
@@ -508,6 +510,10 @@ static const char *record_model(void)
         count = locate_model_candidates();
         if (!count) return "Sin candidatas en las referencias observadas";
     }
+    if (krauser && count == 1 && model_candidates[0].type == KRAUSER_CLASS)
+        return trace_krauser(&model_candidates[0]);
+    if (krauser)
+        report_text("Marcha detallada omitida: se esperaba una sola candidata de tipo cPlKlauser.\n");
     unsigned complete = 0;
     for (unsigned round = 1; round <= 3; ++round) {
         if (round == 2) NotifyStatic(TEX_ICON_SYSTEM, "Ahora camina unos pasos con el mando 1");
@@ -565,6 +571,13 @@ static float player_fields[ASH_Z / sizeof(float) + 1];
 static PositionSample trace[TRACE_SAMPLES];
 static float actor_fields[304 / sizeof(float) + 1];
 
+static void unpack_floor_pairs(PositionSample *sample)
+{
+    sample->reference = (FloorPosition){actor_fields[ASH_X / 4], actor_fields[ASH_Z / 4]};
+    sample->candidate[0] = (FloorPosition){actor_fields[CANDIDATE_A_X / 4], actor_fields[CANDIDATE_A_Z / 4]};
+    sample->candidate[1] = (FloorPosition){actor_fields[296 / 4], actor_fields[304 / 4]};
+}
+
 static const char *sample_position(PositionSample *sample)
 {
     if (actor_in_slot(ASH_SLOT, ASH_CLASS) != ashley ||
@@ -575,9 +588,7 @@ static const char *sample_position(PositionSample *sample)
         actor_in_slot(leon_slot, LEON_CLASS) != leon)
         return "Lectura interrumpida: cambio de escena o de personaje";
 
-    sample->reference = (FloorPosition){actor_fields[ASH_X / 4], actor_fields[ASH_Z / 4]};
-    sample->candidate[0] = (FloorPosition){actor_fields[CANDIDATE_A_X / 4], actor_fields[CANDIDATE_A_Z / 4]};
-    sample->candidate[1] = (FloorPosition){actor_fields[296 / 4], actor_fields[304 / 4]};
+    unpack_floor_pairs(sample);
     sample->player = (FloorPosition){player_fields[ASH_X / 4], player_fields[ASH_Z / 4]};
     sample->yaw = actor_fields[ASH_YAW / sizeof(float)];
     if (!(sample->player.x > -100000 && sample->player.x < 100000 &&
@@ -709,6 +720,68 @@ static void report_position(FloorPosition p)
 {
     report_text(","); report_value(p.x);
     report_text(","); report_value(p.z);
+}
+
+/* Se observa un mando principal ya abierto por el juego. Su ausencia solo
+   deja vacias las columnas de entrada, sin impedir medir al personaje. */
+static int primary_pad_handle(void)
+{
+    int user;
+    if (initial_user(&user) != 0 || user <= 0) return -1;
+    for (int index = 0; index < 4; ++index) {
+        int handle = pad_handle(user, 0, index);
+        if (handle >= 0) return handle;
+    }
+    return -1;
+}
+
+static const char *trace_krauser(ModelCandidate *candidate)
+{
+    enum { WALK = 20, STOP = 80, LAST = 110, PERIOD_MS = 100 };
+    static uint64_t main_pad[32];
+    const int handle = primary_pad_handle();
+    ProcessClock clock_fn = (ProcessClock)find_service("sceKernelGetProcessTime");
+    if (should_stop()) return "Lectura interrumpida";
+    sample_candidate(candidate, 1);
+    report_text("Fases indicadas: 1=quieto, 2=caminar, 3=soltar. ");
+    report_text("Posiciones en centesimas. Mando 1: centro cerca de 128; NA=sin dato.\n");
+    report_text("fila,fase,ms_reales,LX1,LY1,refX,refZ,AX,AZ,BX,BZ\n");
+    uint64_t start = clock_fn ? clock_fn() : 0;
+    uint64_t last_stamp = start;
+    for (unsigned i = 0; i <= LAST; ++i) {
+        if ((i && wait_us(PERIOD_MS * 1000u) != 0) || should_stop())
+            return "Marcha interrumpida";
+        if (i == WALK) NotifyStatic(TEX_ICON_SYSTEM, "CAMINA recto con Krauser (mando 1)");
+        if (i == STOP) NotifyStatic(TEX_ICON_SYSTEM, "SUELTA la palanca del mando 1");
+        if (actor_in_slot(candidate->slot, candidate->type) != candidate->object ||
+            !snapshot(candidate->object, actor_fields, sizeof(actor_fields)) ||
+            actor_in_slot(candidate->slot, candidate->type) != candidate->object)
+            return "Marcha interrumpida: cambio de referencia o lectura incompleta";
+
+        PositionSample sample;
+        unpack_floor_pairs(&sample);
+        report_uint(i); report_text(",");
+        report_uint(i < WALK ? 1u : i < STOP ? 2u : 3u); report_text(",");
+        if (clock_fn) {
+            uint64_t stamp = clock_fn();
+            if (stamp < last_stamp || (stamp - start) / 1000u > UINT32_MAX) clock_fn = NULL;
+            else report_uint((unsigned)((stamp - start) / 1000u));
+            last_stamp = stamp;
+        }
+        if (!clock_fn) report_text("NA");
+        const unsigned char *pad = (const unsigned char *)main_pad;
+        if (handle >= 0 && pad_read(handle, main_pad) == 0 && (pad[4] | pad[5] | pad[6] | pad[7])) {
+            report_text(","); report_uint(pad[4]); report_text(","); report_uint(pad[5]);
+        } else {
+            report_text(",NA,NA");
+        }
+        report_position(sample.reference);
+        report_position(sample.candidate[0]);
+        report_position(sample.candidate[1]);
+        report_text("\n");
+    }
+    sample_candidate(candidate, 2);
+    return "Fin de la marcha de Krauser";
 }
 
 /* Cada orden cambia una sola coordenada de A. Las muestras vuelven a
@@ -1017,7 +1090,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.18 - Mercenarios: con Krauser en pantalla, usa R1 + L3 en el mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.19 - Mercenarios: con Krauser en pantalla, usa R1 + L3 en el mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -1062,7 +1135,7 @@ static void *check_guest(void *arg)
                 start_report("Modelo del jugador");
                 report_text(krauser ? "Etiqueta manual: Krauser (R1 + L3)\n"
                                    : "Etiqueta manual: Leon (L1 + L3)\n");
-                const char *result = record_model();
+                const char *result = record_model(krauser);
                 finish_report(result, krauser ? KRAUSER_REPORT : LEON_REPORT,
                               krauser ? KRAUSER_REPORT ".part" : LEON_REPORT ".part");
             }
@@ -1088,7 +1161,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v018_parcial.txt\n");
+                report_text("Destino: re4coop_v019_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1121,10 +1194,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.18 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.19 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.18 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.19 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
