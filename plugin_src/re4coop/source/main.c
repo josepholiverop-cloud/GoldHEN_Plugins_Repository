@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - Ashley y Leon con dos mandos";
+attr_public const char *g_pluginDesc = "RE4 coop - lectura del modelo en Mercenarios";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000016;
+attr_public uint32_t g_pluginVersion = 0x00000017;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,16 +101,18 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v016.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v016_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v016_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v016.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v017.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v017_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v017_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v017.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define STEP_REPORT "/data/GoldHEN/re4coop_v016_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v016_deslizamiento.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v017_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v017_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v017_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v017_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -231,7 +233,7 @@ static uintptr_t ashley;
 static unsigned confirmed_steps;
 static unsigned angle_changes;
 
-static const char *begin_gesture(void)
+static const char *begin_player_read(void)
 {
     confirmed_steps = 0;
     angle_changes = 0;
@@ -250,7 +252,14 @@ static const char *begin_gesture(void)
         leon_slot = 0xd58ee0u;
         leon = actor_in_slot(leon_slot, LEON_CLASS);
     }
-    if (!leon) return "Leon sin confirmar";
+    if (!leon) return "Jugador principal sin confirmar";
+    return NULL;
+}
+
+static const char *begin_gesture(void)
+{
+    const char *error = begin_player_read();
+    if (error) return error;
     ashley = actor_in_slot(ASH_SLOT, ASH_CLASS);
     if (!ashley || ashley == leon) return "Ashley sin confirmar";
     return NULL;
@@ -297,11 +306,12 @@ static const char *turn_step(float radians, int single)
     return NULL;
 }
 
-static void start_report(void)
+static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.16 | Campana\n");
+    report_text("RE4COOP v0.17 | ");
+    report_text(title); report_text("\n");
 }
 
 static void report_uint(unsigned n)
@@ -313,6 +323,96 @@ static void report_uint(unsigned n)
         n /= 10;
     } while (n);
     report_text(digits + end);
+}
+
+/* CUSA04885 01.01. Valores absolutos de la ficha y el catalogo
+   documentados en la captura historica de v1.37. */
+typedef struct {
+    uintptr_t live_model, card, data;
+    uint32_t index, parts, signature[3];
+} ModelSample;
+
+static int possible_address(uint64_t value)
+{
+    if (value >= 0x100000000ULL && value < 0x80000000000ULL) return 1;
+    for (unsigned i = 0; i < game.count; ++i) {
+        uintptr_t start = game.seg[i].address;
+        if (value >= start && value - start < game.seg[i].size) return 1;
+    }
+    return 0;
+}
+
+static const char *read_model_sample(ModelSample *sample)
+{
+    const uintptr_t catalog = 0xe8f6f8u;
+    uintptr_t type, first_card;
+    uint32_t layout[2];
+    if (actor_in_slot(leon_slot, LEON_CLASS) != leon) return "Cambio de jugador";
+    if (!snapshot(catalog, &type, sizeof(type)) || type != 0xd25c58u ||
+        !snapshot(catalog + 8, &first_card, sizeof(first_card)) || !actor_pointer(first_card) ||
+        !snapshot(catalog + 16, layout, sizeof(layout)) || !layout[0] ||
+        layout[0] > 2000 || layout[1] != 424) return "Catalogo sin confirmar";
+
+    uintptr_t live, card, data;
+    if (!snapshot(leon + 0x920, &live, sizeof(live)) || !actor_pointer(live) ||
+        !snapshot(live + 0x48, &card, sizeof(card)) || card < first_card)
+        return "Ficha del jugador sin confirmar";
+    const uintptr_t delta = card - first_card;
+    if (delta % layout[1] || delta / layout[1] >= layout[0] ||
+        !snapshot(card, &type, sizeof(type)) || type != 0xd315a8u)
+        return "Ficha fuera del catalogo esperado";
+    if (!snapshot(card + 0x08, &sample->parts, sizeof(sample->parts)) ||
+        !snapshot(card + 0x18, &data, sizeof(data)) || !actor_pointer(data))
+        return "Datos del modelo sin confirmar";
+
+    /* Una huella por bloque de 32 bytes. Normalizar posibles direcciones
+       para facilitar comparaciones y escribir solo las huellas en el TXT. */
+    static uint64_t words[12];
+    if (!snapshot(data, words, sizeof(words))) return "Datos de modelo ilegibles";
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t hash = 2166136261u;
+        for (unsigned j = 0; j < 4; ++j) {
+            uint64_t word = words[i * 4 + j];
+            if (possible_address(word)) word = UINT64_MAX;
+            for (unsigned byte = 0; byte < 8; ++byte) {
+                hash = (hash ^ (uint8_t)word) * 16777619u;
+                word >>= 8;
+            }
+        }
+        sample->signature[i] = hash;
+    }
+    uintptr_t check;
+    if (!snapshot(card + 0x18, &check, sizeof(check)) || check != data ||
+        !snapshot(live + 0x48, &check, sizeof(check)) || check != card ||
+        !snapshot(leon + 0x920, &check, sizeof(check)) || check != live ||
+        actor_in_slot(leon_slot, LEON_CLASS) != leon) return "El modelo cambio durante la lectura";
+    sample->live_model = live;
+    sample->card = card;
+    sample->data = data;
+    sample->index = (uint32_t)(delta / layout[1]);
+    return NULL;
+}
+
+static const char *record_model(void)
+{
+    const char *error = begin_player_read();
+    if (error) return error;
+    static ModelSample samples[3];
+    report_text("Muestra,ficha,partes,huella_0,huella_32,huella_64\n");
+    for (unsigned i = 0; i < 3; ++i) {
+        if (should_stop() || (i && wait_us(100000) != 0)) return "Lectura interrumpida";
+        ModelSample *s = &samples[i];
+        error = read_model_sample(s);
+        if (error) return error;
+        if (i && (s->live_model != samples[0].live_model || s->card != samples[0].card ||
+                  s->data != samples[0].data || s->index != samples[0].index))
+            return "Cambio de modelo entre muestras";
+        report_uint(i + 1); report_text(","); report_uint(s->index);
+        report_text(","); report_uint(s->parts);
+        for (unsigned j = 0; j < 3; ++j) { report_text(","); report_uint(s->signature[j]); }
+        report_text("\n");
+    }
+    return "Lectura del modelo completa";
 }
 
 static void finish_report(const char *result, const char *path, const char *pending)
@@ -331,7 +431,7 @@ static void finish_report(const char *result, const char *path, const char *pend
 
 static void finish_turn(const char *result)
 {
-    start_report();
+    start_report("Campana");
     report_text("Pasos de giro confirmados: ");
     report_uint(confirmed_steps);
     report_text("\n");
@@ -801,6 +901,7 @@ static void *check_guest(void *arg)
     int ready = 0;
     int armed = 0;
     int r3_was_down = 0;
+    int model_combo_was_down = 0;
     int left_centered = 0;
     while (!should_stop()) {
         if (handle < 0) {
@@ -810,7 +911,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.16 - Dos mandos: camina con Leon y desliza a Ashley con R1 y la palanca izquierda");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.17 - Mercenarios: con Krauser en pantalla, usa R1 + L3 en el mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -827,6 +928,11 @@ static void *check_guest(void *arg)
         const int rx = state[6];
         const int ry = state[7];
         const int r3 = (state[0] & 0x04) != 0;
+        const unsigned shoulders = state[1] & 0x0cu;
+        const int model_combo = (state[0] & 0x02u) && !r3 &&
+                                (shoulders == 0x08u || shoulders == 0x04u);
+        const int request_model = model_combo && !model_combo_was_down;
+        model_combo_was_down = model_combo;
         const float radians = stick_turn(rx);
         const int lx = state[4];
         const int ly = state[5];
@@ -843,27 +949,40 @@ static void *check_guest(void *arg)
             left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
+        } else if (model_combo) {
+            if (temp_fd >= 0) finish_turn("Giro terminado");
+            if (request_model) {
+                const int krauser = shoulders == 0x08u;
+                start_report("Modelo del jugador");
+                report_text(krauser ? "Etiqueta manual: Krauser (R1 + L3)\n"
+                                   : "Etiqueta manual: Leon (L1 + L3)\n");
+                const char *result = record_model();
+                finish_report(result, krauser ? KRAUSER_REPORT : LEON_REPORT,
+                              krauser ? KRAUSER_REPORT ".part" : LEON_REPORT ".part");
+            }
+            armed = 0;
+            left_centered = 0;
         } else if (slide_requested && temp_fd < 0) {
-            start_report();
+            start_report("Campana");
             const char *result = slide_ashley(handle, slide);
             finish_report(result, SLIDE_REPORT, SLIDE_REPORT ".part");
             armed = 0;
         } else if (trace_requested && !r3 && radians == 0.0f && temp_fd < 0 &&
                    (state[1] & 0x08u) == 0 &&
                    (state[1] & 0x04u) != 0) { /* L1 = 0x0400 */
-            start_report();
+            start_report("Campana");
             const char *result = try_candidate_step();
             finish_report(result, STEP_REPORT, STEP_REPORT ".part");
             armed = 0;
         } else if (trace_requested && !r3 && radians == 0.0f && temp_fd < 0 &&
                    (state[1] & 0x0cu) == 0) {
-            start_report();
+            start_report("Campana");
             report_text("Marcha natural de Ashley, solo lectura.\n");
             const char *outcome = trace_walk();
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v016_parcial.txt\n");
+                report_text("Destino: re4coop_v017_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -896,10 +1015,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.16 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.17 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.16 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.17 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
