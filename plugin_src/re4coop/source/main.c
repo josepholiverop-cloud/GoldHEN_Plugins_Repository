@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - marcha de Krauser en Mercenarios";
+attr_public const char *g_pluginDesc = "RE4 coop - modelos de campana";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000019;
+attr_public uint32_t g_pluginVersion = 0x00000020;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v019.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v019_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v019_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v019.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v020.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v020_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v020_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v020.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,10 +112,11 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v019_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v019_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v019_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v019_deslizamiento.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v020_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v020_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v020_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v020_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v020_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -320,7 +321,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.19 | ");
+    report_text("RE4COOP v0.20 | ");
     report_text(title); report_text("\n");
 }
 
@@ -359,33 +360,41 @@ typedef struct {
     ModelSample first;
 } ModelCandidate;
 
-static const char *read_model_sample(const ModelCandidate *c, ModelSample *sample)
+typedef struct {
+    uintptr_t type, first;
+    uint32_t count, stride;
+} ModelCatalog;
+
+typedef struct {
+    uintptr_t type;
+    uint32_t parts, reserved;
+    uint64_t unused;
+    uintptr_t data;
+} CardHeader;
+
+_Static_assert(sizeof(ModelCatalog) == 24 && offsetof(ModelCatalog, count) == 16,
+               "Formato del catalogo PS4");
+_Static_assert(sizeof(CardHeader) == 32 && offsetof(CardHeader, parts) == 8 &&
+               offsetof(CardHeader, data) == 24, "Formato de la ficha PS4");
+
+static int read_catalog(ModelCatalog *catalog)
 {
-    const uintptr_t catalog = 0xe8f6f8u;
-    uintptr_t type, first_card;
-    uint32_t layout[2];
-    if (actor_in_slot(c->slot, c->type) != c->object) return "Cambio de jugador";
-    if (!snapshot(catalog, &type, sizeof(type)) || type != 0xd25c58u ||
-        !snapshot(catalog + 8, &first_card, sizeof(first_card)) || !actor_pointer(first_card) ||
-        !snapshot(catalog + 16, layout, sizeof(layout)) || !layout[0] ||
-        layout[0] > 2000 || layout[1] != 424) return "Catalogo sin confirmar";
+    return snapshot(0xe8f6f8u, catalog, sizeof(*catalog)) &&
+           catalog->type == 0xd25c58u && actor_pointer(catalog->first) &&
+           catalog->count > 0 && catalog->count <= 2000 && catalog->stride == 424;
+}
 
-    uintptr_t live, card, data;
-    if (!snapshot(c->object + 0x920, &live, sizeof(live)) || !actor_pointer(live) ||
-        !snapshot(live + 0x48, &card, sizeof(card)) || card < first_card)
-        return "Ficha del jugador sin confirmar";
-    const uintptr_t delta = card - first_card;
-    if (delta % layout[1] || delta / layout[1] >= layout[0] ||
-        !snapshot(card, &type, sizeof(type)) || type != 0xd315a8u)
-        return "Ficha fuera del catalogo esperado";
-    if (!snapshot(card + 0x08, &sample->parts, sizeof(sample->parts)) ||
-        !snapshot(card + 0x18, &data, sizeof(data)) || !actor_pointer(data))
-        return "Datos del modelo sin confirmar";
+static int same_catalog(const ModelCatalog *a, const ModelCatalog *b)
+{
+    return a->first == b->first && a->count == b->count && a->stride == b->stride;
+}
 
+static int fingerprint(uintptr_t data, uint32_t signature[3])
+{
     /* Una huella por bloque de 32 bytes. Normalizar posibles direcciones
        para facilitar comparaciones y escribir solo las huellas en el TXT. */
     static uint64_t words[12];
-    if (!snapshot(data, words, sizeof(words))) return "Datos de modelo ilegibles";
+    if (!snapshot(data, words, sizeof(words))) return 0;
     for (unsigned i = 0; i < 3; ++i) {
         uint32_t hash = 2166136261u;
         for (unsigned j = 0; j < 4; ++j) {
@@ -396,17 +405,46 @@ static const char *read_model_sample(const ModelCandidate *c, ModelSample *sampl
                 word >>= 8;
             }
         }
-        sample->signature[i] = hash;
+        signature[i] = hash;
     }
-    uintptr_t check;
-    if (!snapshot(card + 0x18, &check, sizeof(check)) || check != data ||
-        !snapshot(live + 0x48, &check, sizeof(check)) || check != card ||
+    return 1;
+}
+
+/* La misma comprobacion sirve para la ficha activa y para las del catalogo. */
+static int card_fingerprint(uintptr_t card, const CardHeader *header, uint32_t signature[3])
+{
+    CardHeader after;
+    return header->type == 0xd315a8u && actor_pointer(header->data) &&
+           fingerprint(header->data, signature) && snapshot(card, &after, sizeof(after)) &&
+           after.type == header->type && after.parts == header->parts && after.data == header->data;
+}
+
+static const char *read_model_sample(const ModelCandidate *c, ModelSample *sample)
+{
+    ModelCatalog catalog, after;
+    CardHeader header;
+    if (actor_in_slot(c->slot, c->type) != c->object) return "Cambio de jugador";
+    if (!read_catalog(&catalog)) return "Catalogo sin confirmar";
+    uintptr_t live, card, check;
+    if (!snapshot(c->object + 0x920, &live, sizeof(live)) || !actor_pointer(live) ||
+        !snapshot(live + 0x48, &card, sizeof(card)) || card < catalog.first)
+        return "Ficha del jugador sin confirmar";
+    uintptr_t delta = card - catalog.first;
+    if (delta % catalog.stride || delta / catalog.stride >= catalog.count ||
+        !snapshot(card, &header, sizeof(header)) || header.type != 0xd315a8u)
+        return "Ficha fuera del catalogo esperado";
+    if (!card_fingerprint(card, &header, sample->signature))
+        return "Datos de modelo ilegibles o inestables";
+    if (!snapshot(live + 0x48, &check, sizeof(check)) || check != card ||
         !snapshot(c->object + 0x920, &check, sizeof(check)) || check != live ||
-        actor_in_slot(c->slot, c->type) != c->object) return "El modelo cambio durante la lectura";
+        actor_in_slot(c->slot, c->type) != c->object ||
+        !read_catalog(&after) || !same_catalog(&catalog, &after))
+        return "El modelo cambio durante la lectura";
     sample->live_model = live;
     sample->card = card;
-    sample->data = data;
-    sample->index = (uint32_t)(delta / layout[1]);
+    sample->data = header.data;
+    sample->parts = header.parts;
+    sample->index = (uint32_t)(delta / catalog.stride);
     return NULL;
 }
 
@@ -472,6 +510,13 @@ static unsigned locate_model_candidates(void)
 
 static void report_value(float value);
 
+static void report_model_numbers(unsigned index, unsigned parts, const uint32_t sig[3])
+{
+    report_uint(index); report_text(","); report_uint(parts);
+    for (unsigned j = 0; j < 3; ++j) { report_text(","); report_uint(sig[j]); }
+    report_text("\n");
+}
+
 static int sample_candidate(ModelCandidate *c, unsigned round)
 {
     report_text("Muestra "); report_uint(round); report_text(" candidata "); report_uint(c->label);
@@ -490,11 +535,89 @@ static int sample_candidate(ModelCandidate *c, unsigned round)
         m.data != c->first.data || m.index != c->first.index))
         report_text(" | enlaces distintos de la primera lectura completa");
     if (!c->has_model) { c->first = m; c->has_model = 1; }
-    report_text(" | ficha,partes,huellas: "); report_uint(m.index);
-    report_text(","); report_uint(m.parts);
-    for (unsigned j = 0; j < 3; ++j) { report_text(","); report_uint(m.signature[j]); }
-    report_text("\n");
+    report_text(" | ficha,partes,huellas: ");
+    report_model_numbers(m.index, m.parts, m.signature);
     return 1;
+}
+
+static int same_signature(const uint32_t a[3], const uint32_t b[3])
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+}
+
+static const char *campaign_models(void)
+{
+    static const uint32_t krauser_sig[] = {1532065317u, 4192886454u, 3215749882u};
+    static const uint32_t leon_sig[] = {1532065317u, 1889262320u, 3961234954u};
+    const char *error = begin_player_read();
+    if (error) return error;
+
+    ModelCandidate player = {.slot = leon_slot, .object = leon, .type = LEON_CLASS};
+    ModelSample active, final;
+    ModelCatalog catalog, check;
+    if (!read_catalog(&catalog)) return "Catalogo sin confirmar";
+    error = read_model_sample(&player, &active);
+    if (error) return error;
+    if (active.index >= catalog.count || active.card != catalog.first + active.index * catalog.stride)
+        return "Catalogo del jugador distinto";
+    report_text("Jugador activo (ficha,partes,huellas): ");
+    report_model_numbers(active.index, active.parts, active.signature);
+    report_text("Entradas previstas: "); report_uint(catalog.count); report_text("\n");
+
+    unsigned compared = 0, no_data = 0, other = 0, uncertain = 0;
+    unsigned hits_k = 0, hits_l = 0;
+    for (unsigned i = 0; i < catalog.count; ++i) {
+        if (should_stop()) return "Lectura parcial: descarga del plugin";
+        if (i % 32 == 0) {
+            if (i && wait_us(1000) != 0) return "Lectura parcial: espera interrumpida";
+            if (!read_catalog(&check) || !same_catalog(&catalog, &check) ||
+                actor_in_slot(player.slot, player.type) != player.object)
+                return "Lectura parcial: cambio de jugador o catalogo";
+        }
+        uintptr_t card = catalog.first + (uintptr_t)i * catalog.stride;
+        CardHeader header;
+        if (!snapshot(card, &header, sizeof(header))) { ++uncertain; continue; }
+        if (!header.type || (header.type == 0xd315a8u && !header.data)) { ++no_data; continue; }
+        if (header.type != 0xd315a8u) { ++uncertain; continue; }
+        if (header.parts != 9) { ++other; continue; }
+
+        uint32_t sig[3];
+        if (!card_fingerprint(card, &header, sig)) { ++uncertain; continue; }
+        int krauser_match = same_signature(sig, krauser_sig);
+        int leon_match = same_signature(sig, leon_sig);
+        if (krauser_match || leon_match) {
+            uint32_t repeat[3];
+            if (!card_fingerprint(card, &header, repeat) || !same_signature(sig, repeat)) {
+                ++uncertain;
+                continue;
+            }
+        }
+        ++compared;
+        if (krauser_match) ++hits_k;
+        if (leon_match) ++hits_l;
+        if (i == 1 || i == active.index || (krauser_match && hits_k <= 12) ||
+            (leon_match && hits_l <= 12)) {
+            report_text(krauser_match ? "Huellas de Krauser: " :
+                        leon_match ? "Huellas de Leon: " : "Ficha de referencia: ");
+            report_model_numbers(i, header.parts, sig);
+        }
+    }
+
+    error = read_model_sample(&player, &final);
+    if (error || !read_catalog(&check) || !same_catalog(&catalog, &check) ||
+        active.live_model != final.live_model || active.card != final.card || active.data != final.data ||
+        active.parts != final.parts || !same_signature(active.signature, final.signature))
+        return "Lectura parcial: cambio de jugador, ficha activa o catalogo";
+
+    report_text("Comparadas con nueve partes: "); report_uint(compared);
+    report_text("\nCon otras partes: "); report_uint(other);
+    report_text("\nSin tipo o sin datos: "); report_uint(no_data);
+    report_text("\nSin poder verificar: "); report_uint(uncertain);
+    report_text("\nCoincidencias Krauser: "); report_uint(hits_k);
+    report_text("\nCoincidencias Leon: "); report_uint(hits_l); report_text("\n");
+    if (hits_k) return "Campana: coinciden los datos de Krauser";
+    if (!compared || uncertain) return "Campana: sin coincidencia, cobertura parcial";
+    return "Campana: sin coincidencia en las fichas comparadas";
 }
 
 static const char *trace_krauser(ModelCandidate *candidate);
@@ -1090,7 +1213,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.19 - Mercenarios: con Krauser en pantalla, usa R1 + L3 en el mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.20 - Historia: con Leon quieto, usa L1 + R1 + L3 en el mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -1108,10 +1231,10 @@ static void *check_guest(void *arg)
         const int ry = state[7];
         const int r3 = (state[0] & 0x04) != 0;
         const unsigned shoulders = state[1] & 0x0cu;
-        const int model_combo = (state[0] & 0x02u) && !r3 &&
-                                (shoulders == 0x08u || shoulders == 0x04u);
+        const int l3 = (state[0] & 0x02u) != 0;
+        const int model_combo = l3 && !r3 && shoulders != 0;
+        if (!l3) model_combo_was_down = 0;
         const int request_model = model_combo && !model_combo_was_down;
-        model_combo_was_down = model_combo;
         const float radians = stick_turn(rx);
         const int lx = state[4];
         const int ly = state[5];
@@ -1130,7 +1253,13 @@ static void *check_guest(void *arg)
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
         } else if (model_combo) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
-            if (request_model) {
+            if (request_model && shoulders == 0x0cu) {
+                model_combo_was_down = 1;
+                start_report("Comparacion de modelos en historia");
+                const char *result = campaign_models();
+                finish_report(result, CAMPAIGN_REPORT, CAMPAIGN_REPORT ".part");
+            } else if (request_model) {
+                model_combo_was_down = 1;
                 const int krauser = shoulders == 0x08u;
                 start_report("Modelo del jugador");
                 report_text(krauser ? "Etiqueta manual: Krauser (R1 + L3)\n"
@@ -1161,7 +1290,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v019_parcial.txt\n");
+                report_text("Destino: re4coop_v020_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1194,10 +1323,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.19 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.20 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.19 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.20 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
