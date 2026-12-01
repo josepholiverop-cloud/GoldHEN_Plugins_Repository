@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - modelos de campana";
+attr_public const char *g_pluginDesc = "RE4 coop - carga de Leon en historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000020;
+attr_public uint32_t g_pluginVersion = 0x00000021;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v020.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v020_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v020_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v020.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v021.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v021_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v021_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v021.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,11 +112,12 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v020_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v020_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v020_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v020_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v020_deslizamiento.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v021_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v021_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v021_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v021_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v021_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v021_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -321,7 +322,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.20 | ");
+    report_text("RE4COOP v0.21 | ");
     report_text(title); report_text("\n");
 }
 
@@ -545,10 +546,11 @@ static int same_signature(const uint32_t a[3], const uint32_t b[3])
     return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
 }
 
+static const uint32_t leon_sig[] = {1532065317u, 1889262320u, 3961234954u};
+
 static const char *campaign_models(void)
 {
     static const uint32_t krauser_sig[] = {1532065317u, 4192886454u, 3215749882u};
-    static const uint32_t leon_sig[] = {1532065317u, 1889262320u, 3961234954u};
     const char *error = begin_player_read();
     if (error) return error;
 
@@ -1184,6 +1186,107 @@ static const char *trace_walk(void)
     return error ? error : result;
 }
 
+/* Se siguen las dos referencias documentadas del jugador durante una carga.
+   Los numeros de objeto solo identifican direcciones en esta captura. */
+enum { LOAD_SAMPLES = 181, LOAD_INTERVAL_US = 250000 };
+typedef struct {
+    uintptr_t raw;
+    const char *state;
+    int got_slot, player_class, got_model, leon_model, got_xz;
+    ModelSample model;
+    float x, z;
+} LoadRef;
+
+static void read_load_ref(uintptr_t slot, LoadRef *r)
+{
+    *r = (LoadRef){.state = "ilegible"};
+    r->got_slot = snapshot(slot, &r->raw, sizeof(r->raw));
+    if (!r->got_slot) return;
+    if (!r->raw) { r->state = "vacia"; return; }
+    if (!actor_pointer(r->raw)) { r->state = "valor_invalido"; return; }
+    uintptr_t type;
+    if (!snapshot(r->raw, &type, sizeof(type))) return;
+    if (type != LEON_CLASS) { r->state = "otro_tipo"; return; }
+    r->player_class = 1;
+    ModelCandidate c = {.slot = slot, .object = r->raw, .type = type};
+    r->got_model = read_model_sample(&c, &r->model) == NULL;
+    r->leon_model = r->got_model && r->model.parts == 9 &&
+                    same_signature(r->model.signature, leon_sig);
+    r->state = r->leon_model ? "Leon" : r->got_model ? "otra_huella" : "sin_ficha";
+    r->got_xz = snapshot(r->raw + ASH_X, &r->x, sizeof(r->x)) &&
+                snapshot(r->raw + ASH_Z, &r->z, sizeof(r->z));
+}
+
+static void check_load_ref(uintptr_t slot, LoadRef *r)
+{
+    uintptr_t now;
+    if (!r->got_slot) return;
+    if (!snapshot(slot, &now, sizeof(now)) || now != r->raw ||
+        (r->player_class && actor_in_slot(slot, LEON_CLASS) != r->raw))
+        *r = (LoadRef){.state = "inestable"};
+}
+
+static void report_load_ref(const LoadRef *r, uintptr_t *seen, unsigned *count)
+{
+    report_text(","); report_text(r->state); report_text(",");
+    if (r->player_class) {
+        unsigned i = 0;
+        while (i < *count && seen[i] != r->raw) ++i;
+        /* Maximo dos direcciones nuevas por fila. */
+        if (i == *count) seen[(*count)++] = r->raw;
+        report_uint(i + 1);
+    } else report_text("NA");
+    report_text(",");
+    if (r->got_model) report_uint(r->model.index); else report_text("NA");
+    if (r->got_xz) report_position((FloorPosition){r->x, r->z});
+    else report_text(",NA,NA");
+}
+
+static const char *trace_leon_load(void)
+{
+    const char *error = begin_read_session();
+    if (error) return error;
+    static uintptr_t seen[2 * LOAD_SAMPLES];
+    static LoadRef refs[2];
+    unsigned count = 0, samples = 0, one_or_more = 0, shared = 0, distinct = 0;
+    ProcessClock clock_fn = (ProcessClock)find_service("sceKernelGetProcessTime");
+    uint64_t start = clock_fn ? clock_fn() : 0, last = start;
+    report_text("Carga manual de historia. Identidad local por direccion; coordenadas en centesimas.\n");
+    report_text("fila,ms,A_estado,A_id,A_ficha,A_X,A_Z,B_estado,B_id,B_ficha,B_X,B_Z\n");
+    for (unsigned i = 0; i < LOAD_SAMPLES; ++i) {
+        if ((i && wait_us(LOAD_INTERVAL_US) != 0) || should_stop()) break;
+        read_load_ref(ACTOR_SLOT_A, &refs[0]);
+        read_load_ref(ACTOR_SLOT_B, &refs[1]);
+        check_load_ref(ACTOR_SLOT_A, &refs[0]);
+        check_load_ref(ACTOR_SLOT_B, &refs[1]);
+        report_uint(i); report_text(",");
+        if (clock_fn) {
+            uint64_t stamp = clock_fn();
+            if (stamp < last || (stamp - start) / 1000u > UINT32_MAX) clock_fn = NULL;
+            else report_uint((unsigned)((stamp - start) / 1000u));
+            last = stamp;
+        }
+        if (!clock_fn) report_text("NA");
+        report_load_ref(&refs[0], seen, &count);
+        report_load_ref(&refs[1], seen, &count);
+        report_text("\n");
+        ++samples;
+        if (refs[0].leon_model || refs[1].leon_model) ++one_or_more;
+        if (refs[0].leon_model && refs[1].leon_model) {
+            if (refs[0].raw == refs[1].raw) ++shared;
+            else ++distinct;
+        }
+        if (i == 0) NotifyStatic(TEX_ICON_SYSTEM, "AHORA carga la partida de Leon con el mando 1");
+    }
+    report_count("Muestras: ", samples);
+    report_count("Muestras con la huella de Leon: ", one_or_more);
+    report_count("Ambas referencias con huella de Leon, mismo objeto: ", shared);
+    report_count("Ambas referencias con huella de Leon, objetos distintos: ", distinct);
+    if (samples < LOAD_SAMPLES) return "Carga: lectura parcial";
+    if (!one_or_more) return "Carga: sin huella de Leon en estas referencias";
+    return "Fin de la captura de carga de Leon";
+}
+
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
 static float stick_turn(int rx)
 {
@@ -1213,7 +1316,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.20 - Historia: con Leon quieto, usa L1 + R1 + L3 en el mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.21 - Antes de cargar historia: L1 + R1 + R3 en el mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -1243,7 +1346,9 @@ static void *check_guest(void *arg)
         const int trace_requested = left_centered && lx >= 208 && ly >= 80 && ly <= 176;
         if (lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160) left_centered = 1;
         else if (trace_requested || slide_requested) left_centered = 0;
-        const int single = r3 && !r3_was_down && radians == 0.0f && temp_fd < 0;
+        const int load_combo = r3 && !l3 && shoulders == 0x0cu;
+        const int request_load = load_combo && !r3_was_down;
+        const int single = !load_combo && r3 && !r3_was_down && radians == 0.0f && temp_fd < 0;
         r3_was_down = r3;
         if ((state[4] | state[5] | rx | ry) == 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando sin datos");
@@ -1251,6 +1356,15 @@ static void *check_guest(void *arg)
             left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
+        } else if (load_combo) {
+            if (temp_fd >= 0) finish_turn("Giro terminado");
+            if (request_load) {
+                start_report("Carga de Leon en historia");
+                const char *result = trace_leon_load();
+                finish_report(result, LOAD_REPORT, LOAD_REPORT ".part");
+            }
+            armed = 0;
+            left_centered = 0;
         } else if (model_combo) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
             if (request_model && shoulders == 0x0cu) {
@@ -1290,7 +1404,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v020_parcial.txt\n");
+                report_text("Destino: re4coop_v021_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1323,10 +1437,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.20 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.21 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.20 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.21 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
