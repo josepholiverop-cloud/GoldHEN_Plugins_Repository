@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - deslizamiento corto de Ashley";
+attr_public const char *g_pluginDesc = "RE4 coop - deslizamiento de Ashley en dos ejes";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000014;
+attr_public uint32_t g_pluginVersion = 0x00000015;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,17 +101,18 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v014.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v014_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v014_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v014.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v015.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v015_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v015_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v015.tmp"
 #define LEON_CLASS  0xd28500u
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define STEP_REPORT "/data/GoldHEN/re4coop_v014_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v014_deslizamiento.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v015_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v015_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
+#define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
 #define ASH_Z 0x44u
 extern int file_open(const char *, int, int) __asm__("sceKernelOpen");
@@ -300,7 +301,7 @@ static void start_report(void)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.14 | Campana\n");
+    report_text("RE4COOP v0.15 | Campana\n");
 }
 
 static void report_uint(unsigned n)
@@ -369,7 +370,7 @@ static const char *sample_position(PositionSample *sample)
         return "Lectura interrumpida: cambio de escena o de personaje";
 
     sample->reference = (FloorPosition){actor_fields[ASH_X / 4], actor_fields[ASH_Z / 4]};
-    sample->candidate[0] = (FloorPosition){actor_fields[CANDIDATE_A_X / 4], actor_fields[172 / 4]};
+    sample->candidate[0] = (FloorPosition){actor_fields[CANDIDATE_A_X / 4], actor_fields[CANDIDATE_A_Z / 4]};
     sample->candidate[1] = (FloorPosition){actor_fields[296 / 4], actor_fields[304 / 4]};
     sample->player = (FloorPosition){player_fields[ASH_X / 4], player_fields[ASH_Z / 4]};
     sample->yaw = actor_fields[ASH_YAW / sizeof(float)];
@@ -504,8 +505,8 @@ static void report_position(FloorPosition p)
     report_text(","); report_value(p.z);
 }
 
-/* La prueba de marcha distinguió A de B. En este gesto solo cambia X de A.
-   Las muestras de lectura siempre vuelven a validar los dos personajes. */
+/* Cada orden cambia una sola coordenada de A. Las muestras vuelven a
+   validar los dos personajes y conservan el otro eje para comparar. */
 static int resting_sample(const PositionSample *s, const PositionSample *base)
 {
     return near_position(s->reference, s->candidate[0], 1.5f) &&
@@ -541,7 +542,14 @@ static const char *prepare_position_gesture(PositionSample *base)
     return NULL;
 }
 
-static const char *set_ashley_x(const PositionSample *before, float target)
+typedef enum { AXIS_X, AXIS_Z } FloorAxis;
+
+static float coordinate(FloorPosition p, FloorAxis axis)
+{
+    return axis == AXIS_X ? p.x : p.z;
+}
+
+static const char *set_ashley_coordinate(const PositionSample *before, FloorAxis axis, float target)
 {
     if (!(target > -100000.0f && target < 100000.0f)) return "Destino fuera de rango";
     const int64_t stage = 4096;
@@ -550,9 +558,11 @@ static const char *set_ashley_x(const PositionSample *before, float target)
     PositionSample check;
     const char *error = sample_position(&check);
     if (error) return error;
-    if (!resting_sample(&check, before) || check.candidate[0].x != before->candidate[0].x || should_stop())
+    if (!resting_sample(&check, before) || should_stop() ||
+        coordinate(check.candidate[0], axis) != coordinate(before->candidate[0], axis))
         return "Paso omitido: cambio antes de la orden";
-    if (file_read_at(temp_fd, (void *)(ashley + CANDIDATE_A_X), sizeof(target), stage) != (long)sizeof(target))
+    const uintptr_t field = ashley + (axis == AXIS_X ? CANDIDATE_A_X : CANDIDATE_A_Z);
+    if (file_read_at(temp_fd, (void *)field, sizeof(target), stage) != (long)sizeof(target))
         return "Transferencia incompleta; sin reintento";
     return NULL;
 }
@@ -567,7 +577,7 @@ static const char *try_candidate_step(void)
     report_text("espera_ms,AX,AZ,refX,refZ,BX,BZ,LeonX,LeonZ\n");
     report_step_row(0, &base);
     report_text("Orden unica: X de A +80. Lecturas posteriores:\n");
-    error = set_ashley_x(&base, target);
+    error = set_ashley_coordinate(&base, AXIS_X, target);
     if (error) return error;
     static const unsigned at_ms[] = {0, 20, 50, 100, 200, 500};
     int seen_a = 0, seen_ref = 0;
@@ -592,36 +602,57 @@ static const char *try_candidate_step(void)
     return "Referencia en otra posicion a los 0.5 s; ver informe";
 }
 
-/* R1 y la palanca izquierda horizontal. Un cambio de sentido termina el gesto. */
-static int slide_direction(const unsigned char *pad)
+/* Cada gesto usa una sola direccion del escenario. */
+typedef enum { SLIDE_NONE, SLIDE_RIGHT, SLIDE_LEFT, SLIDE_UP, SLIDE_DOWN } SlideDirection;
+
+static SlideDirection slide_direction(const unsigned char *pad)
 {
     if ((pad[1] & 0x0cu) != 0x08u || (pad[0] & 0x04u) ||
-        pad[5] < 80 || pad[5] > 176 || pad[6] < 104 || pad[6] > 152 ||
-        pad[7] < 96 || pad[7] > 160) return 0;
-    if (pad[4] >= 208) return 1;
-    if (pad[4] <= 48) return -1;
-    return 0;
+        pad[6] < 104 || pad[6] > 152 || pad[7] < 96 || pad[7] > 160)
+        return SLIDE_NONE;
+    if (pad[5] >= 80 && pad[5] <= 176) {
+        if (pad[4] >= 208) return SLIDE_RIGHT;
+        if (pad[4] <= 48) return SLIDE_LEFT;
+    }
+    if (pad[4] >= 80 && pad[4] <= 176) {
+        if (pad[5] <= 48) return SLIDE_UP;
+        if (pad[5] >= 208) return SLIDE_DOWN;
+    }
+    return SLIDE_NONE;
 }
 
-static int slide_at_target(const PositionSample *s, const PositionSample *base, float x)
+static void report_slide_input(const char *label, const unsigned char *pad)
 {
-    FloorPosition expected = {x, base->candidate[0].z};
+    report_text(label);
+    report_text(" R1="); report_uint((pad[1] & 0x08u) != 0);
+    report_text(" LX="); report_uint(pad[4]);
+    report_text(" LY="); report_uint(pad[5]);
+    report_text("\n");
+}
+
+static int slide_at_target(const PositionSample *s, const PositionSample *base, FloorPosition expected)
+{
     return near_position(s->candidate[0], expected, 0.5f) &&
            near_position(s->reference, expected, 1.5f) &&
            near_position(s->candidate[1], expected, 1.5f) &&
            near_position(s->player, base->player, 0.5f);
 }
 
-static const char *slide_ashley(int handle, int direction)
+static const char *slide_ashley(int handle, SlideDirection direction)
 {
     PositionSample base, current;
     const char *error = prepare_position_gesture(&base);
     if (error) return error;
     current = base;
     unsigned sent = 0, confirmed = 0;
-    const unsigned limit = 32;
+    const FloorAxis axis = (direction == SLIDE_UP || direction == SLIDE_DOWN) ? AXIS_Z : AXIS_X;
+    const float step = axis == AXIS_Z ? 4.0f : 8.0f;
+    const unsigned limit = axis == AXIS_Z ? 64 : 32;
+    const int sign = (direction == SLIDE_RIGHT || direction == SLIDE_UP) ? 1 : -1;
+    const unsigned char *pad = (const unsigned char *)pad_state;
     const char *stop = "Limite corto del gesto alcanzado";
-    report_text(direction > 0 ? "Sentido: +X\n" : "Sentido: -X\n");
+    report_text(sign > 0 ? "Sentido: +" : "Sentido: -");
+    report_text(axis == AXIS_X ? "X\n" : "Z\n");
     report_text("Coordenadas en centesimas. Esperas nominales.\n");
     report_text("fase,orden,espera_ms,AX,AZ,refX,refZ,BX,BZ,LeonX,LeonZ\nbase,0,");
     report_step_row(0, &base);
@@ -631,20 +662,25 @@ static const char *slide_ashley(int handle, int direction)
             stop = "Mando 2 sin lectura";
             break;
         }
-        if (slide_direction((const unsigned char *)pad_state) != direction) {
+        if (!sent) report_slide_input("Primera lectura tras preparar:", pad);
+        if (slide_direction(pad) != direction) {
+            report_slide_input("Entrada que termino la orden:", pad);
             stop = "Fin de la orden del mando 2";
             break;
         }
-        const float target = base.candidate[0].x + direction * 8.0f * (sent + 1);
-        error = set_ashley_x(&current, target);
+        const float target = coordinate(base.candidate[0], axis) + sign * step * (sent + 1);
+        FloorPosition expected = base.candidate[0];
+        if (axis == AXIS_Z) expected.z = target;
+        else expected.x = target;
+        error = set_ashley_coordinate(&current, axis, target);
         if (error) { stop = error; break; }
         ++sent;
         error = sample_position(&current);
         if (error) return error;
         report_text("inmediata,"); report_uint(sent); report_text(",");
         report_step_row(0, &current);
-        if (current.candidate[0].x != target) {
-            stop = "El juego cambio la X inmediata";
+        if (coordinate(current.candidate[0], axis) != target) {
+            stop = "El juego cambio la coordenada inmediata";
             break;
         }
         /* No se envia el incremento siguiente hasta verlo en las tres lecturas. */
@@ -654,7 +690,7 @@ static const char *slide_ashley(int handle, int direction)
             if (error) return error;
             report_text("lectura,"); report_uint(sent); report_text(",");
             report_step_row(attempt * 25, &current);
-            if (slide_at_target(&current, &base, target)) { ++confirmed; break; }
+            if (slide_at_target(&current, &base, expected)) { ++confirmed; break; }
         }
         if (confirmed != sent) {
             stop = "Las posiciones no confirmaron el ultimo incremento";
@@ -673,6 +709,8 @@ static const char *slide_ashley(int handle, int direction)
             if (error) return error;
             report_text("reposo,"); report_uint(sent); report_text(",");
             report_step_row(after_ms[i], &current);
+            if (pad_read(handle, pad_state) == 0) report_slide_input("Mando en reposo del personaje:", pad);
+            else report_text("Mando sin lectura en reposo del personaje\n");
         }
     }
     return stop;
@@ -754,7 +792,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.14 - Ashley: manten R1 e inclina la palanca izquierda hacia un lado");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.15 - Ashley: manten R1 e inclina la palanca izquierda hacia arriba");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -774,7 +812,7 @@ static void *check_guest(void *arg)
         const float radians = stick_turn(rx);
         const int lx = state[4];
         const int ly = state[5];
-        const int slide = slide_direction(state);
+        const SlideDirection slide = slide_direction(state);
         const int slide_requested = left_centered && slide;
         const int trace_requested = left_centered && lx >= 208 && ly >= 80 && ly <= 176;
         if (lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160) left_centered = 1;
@@ -807,7 +845,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v014_parcial.txt\n");
+                report_text("Destino: re4coop_v015_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -840,10 +878,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.14 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.15 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.14 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.15 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
