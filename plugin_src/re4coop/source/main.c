@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - carga de Leon en historia";
+attr_public const char *g_pluginDesc = "RE4 coop - dos cuerpos en historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000021;
+attr_public uint32_t g_pluginVersion = 0x00000022;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v021.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v021_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v021_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v021.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v022.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v022_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v022_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v022.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,12 +112,13 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v021_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v021_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v021_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v021_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v021_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v021_deslizamiento.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v022_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v022_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v022_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v022_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v022_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v022_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v022_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -322,7 +323,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.21 | ");
+    report_text("RE4COOP v0.22 | ");
     report_text(title); report_text("\n");
 }
 
@@ -1287,6 +1288,144 @@ static const char *trace_leon_load(void)
     return "Fin de la captura de carga de Leon";
 }
 
+/* La cabecera de 24 bytes esta verificada para el catalogo de modelos.
+   Se ensaya ese formato con dos actores conocidos; un encaje es una pista. */
+enum { TABLE_STEP_BYTES = 16384, TABLE_MAX_BYTES = 16 * 1024 * 1024, KEEP_PER_KIND = 8 };
+typedef struct {
+    uintptr_t address;
+    ModelCatalog header;
+} ActorTableHit;
+
+static int actor_table_index(const ModelCatalog *h, uintptr_t actor)
+{
+    if (actor < h->first) return -1;
+    uintptr_t delta = actor - h->first;
+    if (delta % h->stride || delta / h->stride >= h->count) return -1;
+    return (int)(delta / h->stride);
+}
+
+static int table_bytes_in_game(uintptr_t p, size_t n)
+{
+    for (unsigned i = 0; i < game.count; ++i) {
+        const Segment *seg = &game.seg[i];
+        if ((seg->prot & 1) && n <= seg->size && p >= seg->address &&
+            p - seg->address <= seg->size - n) return 1;
+    }
+    return 0;
+}
+
+/* Solo se publican nombres esperados, si la etiqueta completa coincide. */
+static const char *table_kind(uintptr_t type)
+{
+    static const char *const names[] = {"6cEmMgr", "8cManagerI3cEmE", "11cModInfoMgr"};
+    static char observed[24];
+    uintptr_t info, name;
+    if (type < 8 || !table_bytes_in_game(type - 8, 8) || !snapshot(type - 8, &info, 8) ||
+        !table_bytes_in_game(info, 16) || !snapshot(info + 8, &name, 8) ||
+        !table_bytes_in_game(name, sizeof(observed)) || !snapshot(name, observed, sizeof(observed)))
+        return "sin etiqueta";
+    for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
+        unsigned j = 0;
+        while (names[i][j] && names[i][j] == observed[j]) ++j;
+        if (!names[i][j] && !observed[j]) return names[i];
+    }
+    return "sin etiqueta conocida";
+}
+
+static int actors_still_present(void)
+{
+    return actor_in_slot(leon_slot, LEON_CLASS) == leon &&
+           actor_in_slot(ASH_SLOT, ASH_CLASS) == ashley;
+}
+
+static const char *compare_actor_tables(void)
+{
+    const char *error = begin_gesture();
+    if (error) return error;
+    ModelCatalog control;
+    if (!read_catalog(&control)) return "Catalogo de referencia sin confirmar";
+    static uint64_t words[TABLE_STEP_BYTES / 8 + 2];
+    static ActorTableHit hits[3][KEEP_PER_KIND];
+    unsigned totals[3] = {0, 0, 0};
+    unsigned tried = 0, readable = 0, missed = 0, both_confirmed = 0;
+    int capped = 0, saw_control = 0;
+    report_text("Etiqueta del catalogo de referencia: "); report_text(table_kind(control.type)); report_text("\n");
+    report_text("Leon y Ashley en dos direcciones distintas. Formato ensayado: inicio, cantidad, paso.\n");
+    for (unsigned s = 0; s < game.count; ++s) {
+        const Segment *seg = &game.seg[s];
+        if ((seg->prot & 7) != 3 || seg->size < sizeof(ModelCatalog) || (seg->address & 7u))
+            continue;
+        /* Posiciones de cabecera de 8 en 8; 16 bytes extra unen dos bloques. */
+        size_t span = ((seg->size - sizeof(ModelCatalog)) / 8u + 1u) * 8u;
+        for (size_t off = 0; off < span;) {
+            if (tried >= TABLE_MAX_BYTES) { capped = 1; break; }
+            if (should_stop()) return "Lectura parcial: descarga del plugin";
+            if ((off % (16u * TABLE_STEP_BYTES)) == 0 &&
+                (!actors_still_present() || wait_us(1000) != 0))
+                return "Lectura parcial: cambio de escena o espera interrumpida";
+            size_t step = span - off;
+            if (step > TABLE_STEP_BYTES) step = TABLE_STEP_BYTES;
+            if (step > TABLE_MAX_BYTES - tried) step = TABLE_MAX_BYTES - tried;
+            uintptr_t start = seg->address + off;
+            tried += (unsigned)step;
+            off += step;
+            if (!snapshot(start, words, step + 16u)) { ++missed; continue; }
+            readable += (unsigned)step;
+            for (size_t j = 0; j < step / 8u; ++j) {
+                ModelCatalog h = {.type = words[j], .first = words[j+1],
+                                  .count = (uint32_t)words[j+2], .stride = (uint32_t)(words[j+2] >> 32)};
+                uintptr_t address = start + j * 8u;
+                if (address == 0xe8f6f8u && h.type == control.type && same_catalog(&h, &control))
+                    saw_control = 1;
+                if (!h.count || h.count > 4096 || h.stride < 0x134u || h.stride > 0x10000u ||
+                    (h.stride & 7u) || !actor_pointer(h.first)) continue;
+                int li = actor_table_index(&h, leon);
+                int ai = actor_table_index(&h, ashley);
+                if ((li < 0 && ai < 0) || (li >= 0 && h.stride < 0x928u) ||
+                    (h.type & 7u) || !table_bytes_in_game(h.type, sizeof(uintptr_t))) continue;
+                unsigned kind = li < 0 ? 1u : ai < 0 ? 0u : 2u;
+                if (totals[kind] < KEEP_PER_KIND)
+                    hits[kind][totals[kind]] = (ActorTableHit){address, h};
+                ++totals[kind];
+            }
+        }
+        if (capped) break;
+    }
+    report_count("Posiciones de cabecera intentadas: ", tried / 8u);
+    report_count("Posiciones de cabecera leidas: ", readable / 8u);
+    report_count("Bloques ilegibles: ", missed);
+    report_count("Quedo zona tras el limite: ", (unsigned)capped);
+    report_count("Catalogo de referencia reconocido dentro del recorrido: ", (unsigned)saw_control);
+    if (!readable) return "Sin bloques de datos comparables";
+    if (wait_us(100000) != 0 || should_stop() || !actors_still_present())
+        return "Lectura parcial: identidades sin confirmar al repetir";
+
+    for (unsigned k = 0; k < 3; ++k) {
+        report_text(k == 0 ? "Solo Leon" : k == 1 ? "Solo Ashley" : "Ambos cuerpos");
+        report_text(" | candidatas: "); report_uint(totals[k]); report_text("\n");
+        unsigned stable = 0;
+        for (unsigned n = 0; n < totals[k] && n < KEEP_PER_KIND; ++n) {
+            const ActorTableHit *hit = &hits[k][n];
+            ModelCatalog h;
+            if (!snapshot(hit->address, &h, sizeof(h)) || h.type != hit->header.type ||
+                !same_catalog(&h, &hit->header)) continue;
+            ++stable;
+            report_text("  tabla+"); report_uint((unsigned)(hit->address - 0x400000u));
+            report_text(" tipo+"); report_uint((unsigned)(h.type - 0x400000u));
+            report_text(" etiqueta="); report_text(table_kind(h.type));
+            report_text(" cantidad,paso="); report_uint(h.count); report_text(","); report_uint(h.stride);
+            if (k != 1) { report_text(" Leon="); report_uint((unsigned)actor_table_index(&h, leon)); }
+            if (k != 0) { report_text(" Ashley="); report_uint((unsigned)actor_table_index(&h, ashley)); }
+            report_text("\n");
+        }
+        report_count("  Estables entre las primeras ocho: ", stable);
+        if (k == 2) both_confirmed = stable;
+    }
+    if (!actors_still_present()) return "Lectura parcial: los actores cambiaron al finalizar";
+    if (both_confirmed) return "Hay una tabla candidata para los dos cuerpos";
+    return "Sin tabla comun confirmada en la zona leida";
+}
+
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
 static float stick_turn(int rx)
 {
@@ -1306,6 +1445,7 @@ static void *check_guest(void *arg)
     int ready = 0;
     int armed = 0;
     int r3_was_down = 0;
+    int up_was_down = 0;
     int model_combo_was_down = 0;
     int left_centered = 0;
     while (!should_stop()) {
@@ -1316,7 +1456,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.21 - Antes de cargar historia: L1 + R1 + R3 en el mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.22 - Con Leon y Ashley: pulsa arriba en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -1332,6 +1472,9 @@ static void *check_guest(void *arg)
         const unsigned char *state = (const unsigned char *)pad_state;
         const int rx = state[6];
         const int ry = state[7];
+        const int up = (state[0] & 0x10u) != 0;
+        const int request_table = up && !up_was_down;
+        up_was_down = up;
         const int r3 = (state[0] & 0x04) != 0;
         const unsigned shoulders = state[1] & 0x0cu;
         const int l3 = (state[0] & 0x02u) != 0;
@@ -1356,6 +1499,15 @@ static void *check_guest(void *arg)
             left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
+        } else if (up && !r3 && !l3 && !shoulders && radians == 0.0f &&
+                   lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160 && ry >= 96 && ry <= 160) {
+            if (temp_fd >= 0) finish_turn("Giro terminado");
+            if (request_table) {
+                start_report("Dos cuerpos en historia");
+                const char *result = compare_actor_tables();
+                finish_report(result, TABLE_REPORT, TABLE_REPORT ".part");
+            }
+            left_centered = 0;
         } else if (load_combo) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
             if (request_load) {
@@ -1404,7 +1556,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v021_parcial.txt\n");
+                report_text("Destino: re4coop_v022_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1437,10 +1589,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.21 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.22 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.21 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.22 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
