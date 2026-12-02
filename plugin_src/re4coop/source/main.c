@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - dos cuerpos en historia";
+attr_public const char *g_pluginDesc = "RE4 coop - carga de las plazas de historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000022;
+attr_public uint32_t g_pluginVersion = 0x00000023;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v022.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v022_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v022_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v022.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v023.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v023_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v023_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v023.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,13 +112,14 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define TABLE_REPORT "/data/GoldHEN/re4coop_v022_dos_cuerpos.txt"
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v022_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v022_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v022_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v022_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v022_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v022_deslizamiento.txt"
+#define ROSTER_REPORT "/data/GoldHEN/re4coop_v023_plazas.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v023_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v023_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v023_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v023_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v023_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v023_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v023_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -323,7 +324,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.22 | ");
+    report_text("RE4COOP v0.23 | ");
     report_text(title); report_text("\n");
 }
 
@@ -1314,16 +1315,20 @@ static int table_bytes_in_game(uintptr_t p, size_t n)
     return 0;
 }
 
-/* Solo se publican nombres esperados, si la etiqueta completa coincide. */
+/* La etiqueta se lee unicamente desde segmentos del juego. */
+static int read_type_label(uintptr_t type, char *out, size_t n)
+{
+    uintptr_t info, name;
+    return type >= 8 && table_bytes_in_game(type - 8, 8) && snapshot(type - 8, &info, 8) &&
+           table_bytes_in_game(info, 16) && snapshot(info + 8, &name, 8) &&
+           table_bytes_in_game(name, n) && snapshot(name, out, n);
+}
+
 static const char *table_kind(uintptr_t type)
 {
     static const char *const names[] = {"6cEmMgr", "8cManagerI3cEmE", "11cModInfoMgr"};
     static char observed[24];
-    uintptr_t info, name;
-    if (type < 8 || !table_bytes_in_game(type - 8, 8) || !snapshot(type - 8, &info, 8) ||
-        !table_bytes_in_game(info, 16) || !snapshot(info + 8, &name, 8) ||
-        !table_bytes_in_game(name, sizeof(observed)) || !snapshot(name, observed, sizeof(observed)))
-        return "sin etiqueta";
+    if (!read_type_label(type, observed, sizeof(observed))) return "sin etiqueta";
     for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
         unsigned j = 0;
         while (names[i][j] && names[i][j] == observed[j]) ++j;
@@ -1426,6 +1431,216 @@ static const char *compare_actor_tables(void)
     return "Sin tabla comun confirmada en la zona leida";
 }
 
+/* Cabecera observada en el registro v0.22 de CUSA04885 v01.01.
+   El campo first es tambien la referencia historica ACTOR_SLOT_B. */
+#define EM_HEADER (ACTOR_SLOT_B - offsetof(ModelCatalog, first))
+#define EM_TYPE (0x400000u + 9571440u)
+enum { EM_COUNT = 60, EM_STRIDE = 4128, EM_OTHER = 1, EM_UNREAD = 2 };
+_Static_assert(EM_HEADER == 0x400000u + 9801432u, "Cabecera del registro v0.22");
+_Static_assert(ACTOR_SLOT_A + sizeof(uintptr_t) == ASH_SLOT, "Referencias contiguas");
+
+typedef struct {
+    uintptr_t first_type, last_type;
+    unsigned reads, first_row, last_row, changes, gaps;
+    unsigned first_leon_row_plus_one, first_ashley_row_plus_one;
+} EntryHistory;
+static EntryHistory roster_history[EM_COUNT];
+static uintptr_t roster_types[EM_COUNT];
+
+static const char *read_roster_header(ModelCatalog *h)
+{
+    if (!snapshot(EM_HEADER, h, sizeof(*h))) return "ilegible";
+    if (h->type != EM_TYPE) return "tipo_distinto";
+    if (!h->first) return "sin_lista";
+    if (h->count != EM_COUNT || h->stride != EM_STRIDE) return "formato_distinto";
+    /* Todo el intervalo debe caber dentro del rango de cuerpos conocido. */
+    if (!actor_pointer(h->first) ||
+        h->first > 0x80000000000ULL - (uintptr_t)EM_STRIDE * EM_COUNT) return "inicio_fuera";
+    return NULL;
+}
+
+static uintptr_t read_entry_type(uintptr_t entry)
+{
+    uintptr_t type;
+    if (!snapshot(entry, &type, sizeof(type))) return EM_UNREAD;
+    if (!type) return 0;
+    if ((type & 7u) || !table_bytes_in_game(type, sizeof(type))) return EM_OTHER;
+    return type;
+}
+
+/* Publicar solo nombres simples de clase del juego (p. ej. 3cEm). */
+static void report_simple_class(uintptr_t type)
+{
+    static char name[32];
+    if (!read_type_label(type, name, sizeof(name)) || name[0] < '1' || name[0] > '9') return;
+    unsigned start = 1, n = (unsigned)(name[0] - '0');
+    if (name[1] >= '0' && name[1] <= '9') {
+        n = n * 10 + (unsigned)(name[1] - '0');
+        ++start;
+    }
+    if (n < 2 || start + n >= sizeof(name) || name[start] != 'c' || name[start+n] != 0) return;
+    for (unsigned i = start + 1; i < start + n; ++i) {
+        char c = name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_')) return;
+    }
+    report_text("/"); report_text(name + start);
+}
+
+static void report_entry_type(uintptr_t type)
+{
+    if (type == 0) report_text("cero");
+    else if (type == EM_OTHER) report_text("otro_valor");
+    else if (type == LEON_CLASS) report_text("clase_Leon");
+    else if (type == ASH_CLASS) report_text("clase_Ashley");
+    else if (type == KRAUSER_CLASS) report_text("clase_Krauser");
+    else {
+        report_text("juego+"); report_uint((unsigned)(type - 0x400000u)); report_simple_class(type);
+    }
+}
+
+/* Una referencia conocida solo identifica al personaje cuando coincide con el
+   inicio de una plaza y con el tipo leido en esa misma plaza. */
+static int report_roster_ref(int refs_ok, uintptr_t object, uintptr_t expected, const ModelCatalog *h)
+{
+    report_text(",");
+    if (!refs_ok) { report_text("inestable_o_ilegible"); return -1; }
+    if (!object) { report_text("sin_ref"); return -1; }
+    int index = actor_table_index(h, object);
+    if (index < 0) { report_text("fuera"); return -1; }
+    if (roster_types[index] != expected) { report_text("sin_tipo@"); report_uint((unsigned)index); return -1; }
+    report_uint((unsigned)index);
+    return index;
+}
+
+static void record_roster_entries(unsigned row)
+{
+    enum { LEON, ASHLEY, ZERO, GAME_TYPE, OTHER, UNREAD, NCOUNTS };
+    static unsigned counts[NCOUNTS];
+    for (unsigned i = 0; i < NCOUNTS; ++i) counts[i] = 0;
+    for (unsigned k = 0; k < EM_COUNT; ++k) {
+        EntryHistory *entry = &roster_history[k];
+        uintptr_t type = roster_types[k];
+        if (type == EM_UNREAD) {
+            ++counts[UNREAD];
+            ++entry->gaps;
+            continue;
+        }
+        if (!entry->reads) {
+            entry->first_type = type;
+            entry->first_row = row;
+        } else if (entry->last_type != type) ++entry->changes;
+        ++entry->reads;
+        entry->last_type = type;
+        entry->last_row = row;
+        if (type == LEON_CLASS) {
+            if (!entry->first_leon_row_plus_one) entry->first_leon_row_plus_one = row + 1;
+            ++counts[LEON];
+        } else if (type == ASH_CLASS) {
+            if (!entry->first_ashley_row_plus_one) entry->first_ashley_row_plus_one = row + 1;
+            ++counts[ASHLEY];
+        } else if (!type) ++counts[ZERO];
+        else if (type == EM_OTHER) ++counts[OTHER];
+        else ++counts[GAME_TYPE];
+    }
+    for (unsigned i = 0; i < NCOUNTS; ++i) {
+        report_text(","); report_uint(counts[i]);
+    }
+    report_text("\n");
+}
+
+static void report_roster_history(unsigned generation)
+{
+    report_count("Detalle de la ultima serie con cabecera comprobada: ", generation);
+    report_text("plaza,primera_fila,primer_tipo,ultima_fila,ultimo_tipo,cambios_observados,lecturas,ilegibles,primera_clase_Leon,primera_clase_Ashley\n");
+    for (unsigned k = 0; k < EM_COUNT; ++k) {
+        const EntryHistory *entry = &roster_history[k];
+        report_uint(k); report_text(",");
+        if (entry->reads) {
+            report_uint(entry->first_row); report_text(","); report_entry_type(entry->first_type);
+            report_text(","); report_uint(entry->last_row); report_text(","); report_entry_type(entry->last_type);
+        } else report_text("NA,NA,NA,NA");
+        report_text(","); report_uint(entry->changes); report_text(","); report_uint(entry->reads);
+        report_text(","); report_uint(entry->gaps); report_text(",");
+        if (entry->first_leon_row_plus_one) report_uint(entry->first_leon_row_plus_one - 1);
+        else report_text("NA");
+        report_text(",");
+        if (entry->first_ashley_row_plus_one) report_uint(entry->first_ashley_row_plus_one - 1);
+        else report_text("NA");
+        report_text("\n");
+    }
+}
+
+static const char *trace_actor_roster(void)
+{
+    const char *error = begin_read_session();
+    if (error) return error;
+    unsigned generation = 0, rows = 0, stable = 0, pair_rows = 0, valid_rows = 0;
+    int continuous = 0, previous_leon = -1, previous_ashley = -1;
+    uintptr_t previous_first = 0;
+    ProcessClock clock_fn = (ProcessClock)find_service("sceKernelGetProcessTime");
+    uint64_t start = clock_fn ? clock_fn() : 0;
+    report_text("Primer valor de cada plaza. Cero o un tipo repetido no demuestran que la plaza este libre.\n");
+    report_text("fila,ms,estado,serie,ref_Leon,ref_Ashley,tipos_Leon,tipos_Ashley,ceros,otros_en_juego,otros_valores,ilegibles\n");
+    for (unsigned i = 0; i < LOAD_SAMPLES; ++i) {
+        if (should_stop() || (i && wait_us(LOAD_INTERVAL_US) != 0)) break;
+        report_uint(i); report_text(",");
+        uint64_t now = clock_fn ? clock_fn() : 0;
+        if (clock_fn && now >= start && (now - start) / 1000u <= UINT32_MAX)
+            report_uint((unsigned)((now - start) / 1000u));
+        else report_text("NA");
+        report_text(",");
+        ++rows;
+        ModelCatalog h, end;
+        static uintptr_t refs[2], after[2];
+        int refs_ok = 0;
+        const char *state = read_roster_header(&h);
+        if (!state) {
+            refs_ok = snapshot(ACTOR_SLOT_A, refs, sizeof(refs));
+            for (unsigned k = 0; k < EM_COUNT; ++k)
+                roster_types[k] = read_entry_type(h.first + (uintptr_t)k * h.stride);
+            int last_read = snapshot(ACTOR_SLOT_A, after, sizeof(after));
+            refs_ok = refs_ok && last_read;
+            if (read_roster_header(&end) || !same_catalog(&h, &end)) state = "lista_cambio";
+        }
+        if (state) {
+            report_text(state); report_text(",NA,NA,NA,NA,NA,NA,NA,NA,NA\n");
+            continuous = 0;
+            stable = 0;
+        } else {
+            if (!continuous || h.first != previous_first) {
+                ++generation;
+                stable = 0;
+                for (unsigned k = 0; k < EM_COUNT; ++k) roster_history[k] = (EntryHistory){0};
+            }
+            continuous = 1;
+            previous_first = h.first;
+            ++valid_rows;
+            report_text("ok,"); report_uint(generation);
+            int li = report_roster_ref(refs_ok && refs[0] == after[0], refs[0], LEON_CLASS, &h);
+            int ai = report_roster_ref(refs_ok && refs[1] == after[1], refs[1], ASH_CLASS, &h);
+            record_roster_entries(i);
+            if (li >= 0 && ai >= 0 && li != ai) {
+                ++pair_rows;
+                if (li != previous_leon || ai != previous_ashley) stable = 0;
+                ++stable;
+            } else stable = 0;
+            previous_leon = li;
+            previous_ashley = ai;
+        }
+        if (!i) NotifyStatic(TEX_ICON_SYSTEM, "AHORA carga la partida con Ashley usando el mando 1");
+        if (stable >= 9) break;
+    }
+    if (generation) report_roster_history(generation);
+    report_count("Filas totales: ", rows);
+    report_count("Filas con cabecera comprobada antes y despues: ", valid_rows);
+    report_count("Filas con ambos personajes identificados por su referencia: ", pair_rows);
+    if (stable >= 9) return "Listo: Leon y Ashley ubicados durante la carga";
+    if (rows < LOAD_SAMPLES) return "Carga interrumpida: captura parcial";
+    if (pair_rows) return "Carga: ambos vistos sin completar la espera";
+    return valid_rows ? "Carga: plazas leidas; pareja sin confirmar" : "Carga: sin lista confirmada";
+}
+
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
 static float stick_turn(int rx)
 {
@@ -1445,7 +1660,7 @@ static void *check_guest(void *arg)
     int ready = 0;
     int armed = 0;
     int r3_was_down = 0;
-    int up_was_down = 0;
+    unsigned previous_vertical = 0;
     int model_combo_was_down = 0;
     int left_centered = 0;
     while (!should_stop()) {
@@ -1456,12 +1671,13 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.22 - Con Leon y Ashley: pulsa arriba en la cruceta del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.23 - Antes de cargar: pulsa abajo en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
             if (owned) pad_close(handle);
             handle = -1;
+            previous_vertical = 0;
             owned = 0;
             armed = 0;
             left_centered = 0;
@@ -1472,9 +1688,11 @@ static void *check_guest(void *arg)
         const unsigned char *state = (const unsigned char *)pad_state;
         const int rx = state[6];
         const int ry = state[7];
-        const int up = (state[0] & 0x10u) != 0;
-        const int request_table = up && !up_was_down;
-        up_was_down = up;
+        const unsigned vertical = state[0] & 0x50u;
+        const int up = vertical == 0x10u;
+        const int down = vertical == 0x40u;
+        const int vertical_tap = (previous_vertical & vertical) == 0;
+        previous_vertical = vertical;
         const int r3 = (state[0] & 0x04) != 0;
         const unsigned shoulders = state[1] & 0x0cu;
         const int l3 = (state[0] & 0x02u) != 0;
@@ -1499,10 +1717,14 @@ static void *check_guest(void *arg)
             left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
-        } else if (up && !r3 && !l3 && !shoulders && radians == 0.0f &&
+        } else if ((up || down) && !r3 && !l3 && !shoulders && radians == 0.0f &&
                    lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160 && ry >= 96 && ry <= 160) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
-            if (request_table) {
+            if (vertical_tap && down) {
+                start_report("Plazas de personajes durante la carga");
+                const char *result = trace_actor_roster();
+                finish_report(result, ROSTER_REPORT, ROSTER_REPORT ".part");
+            } else if (vertical_tap && up) {
                 start_report("Dos cuerpos en historia");
                 const char *result = compare_actor_tables();
                 finish_report(result, TABLE_REPORT, TABLE_REPORT ".part");
@@ -1556,7 +1778,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v022_parcial.txt\n");
+                report_text("Destino: re4coop_v023_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1589,10 +1811,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.22 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.23 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.22 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.23 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
