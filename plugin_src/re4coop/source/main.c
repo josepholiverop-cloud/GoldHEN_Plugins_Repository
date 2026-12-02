@@ -5,7 +5,7 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - carga de las plazas de historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000023;
+attr_public uint32_t g_pluginVersion = 0x00000024;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v023.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v023_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v023_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v023.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v024.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v024_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v024_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v024.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,14 +112,14 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define ROSTER_REPORT "/data/GoldHEN/re4coop_v023_plazas.txt"
-#define TABLE_REPORT "/data/GoldHEN/re4coop_v023_dos_cuerpos.txt"
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v023_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v023_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v023_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v023_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v023_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v023_deslizamiento.txt"
+#define ROSTER_REPORT "/data/GoldHEN/re4coop_v024_actividad.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v024_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v024_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v024_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v024_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v024_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v024_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v024_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -324,7 +324,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.23 | ");
+    report_text("RE4COOP v0.24 | ");
     report_text(title); report_text("\n");
 }
 
@@ -1459,13 +1459,17 @@ static const char *read_roster_header(ModelCatalog *h)
     return NULL;
 }
 
-static uintptr_t read_entry_type(uintptr_t entry)
+static uintptr_t normalized_entry_type(uintptr_t type)
 {
-    uintptr_t type;
-    if (!snapshot(entry, &type, sizeof(type))) return EM_UNREAD;
     if (!type) return 0;
     if ((type & 7u) || !table_bytes_in_game(type, sizeof(type))) return EM_OTHER;
     return type;
+}
+
+static uintptr_t read_entry_type(uintptr_t entry)
+{
+    uintptr_t type;
+    return snapshot(entry, &type, sizeof(type)) ? normalized_entry_type(type) : EM_UNREAD;
 }
 
 /* Publicar solo nombres simples de clase del juego (p. ej. 3cEm). */
@@ -1571,15 +1575,170 @@ static void report_roster_history(unsigned generation)
     }
 }
 
+/* Hipotesis de la disposicion de cUnit/cManager en PS4. Solo se copian las
+   plazas del intervalo validado; los enlaces se recorren en la copia local. */
+typedef struct {
+    uintptr_t type;
+    uint32_t flags, padding;
+    uintptr_t next;
+} UnitPrefix;
+_Static_assert(offsetof(UnitPrefix, flags) == 8 && offsetof(UnitPrefix, next) == 16 &&
+               sizeof(UnitPrefix) == 24 && EM_COUNT < 64, "Campos ensayados");
+enum { ROOT_OFFSET = 32, STATE_MASK = 0x601, MAX_JOIN_REPORTS = 40, PAIRED_ROWS_TO_FINISH = 17 };
+static UnitPrefix unit_prefix[EM_COUNT];
+static unsigned char prefix_ok[EM_COUNT];
+static uintptr_t roots[2];
+static unsigned unread_prefixes, changed_prefixes;
+static int head_ok, second_root_ok;
+
+static void read_roster_links(const ModelCatalog *h)
+{
+    static uintptr_t roots_after[2];
+    int roots_read = table_bytes_in_game(EM_HEADER + ROOT_OFFSET, sizeof(roots)) &&
+                     snapshot(EM_HEADER + ROOT_OFFSET, roots, sizeof(roots));
+    unread_prefixes = changed_prefixes = 0;
+    for (unsigned k = 0; k < EM_COUNT; ++k) {
+        uintptr_t p = h->first + (uintptr_t)k * h->stride;
+        UnitPrefix *u = &unit_prefix[k];
+        prefix_ok[k] = (unsigned char)snapshot(p, u, sizeof(*u));
+        if (!prefix_ok[k]) { roster_types[k] = read_entry_type(p); continue; }
+        roster_types[k] = normalized_entry_type(u->type);
+    }
+    for (unsigned k = 0; k < EM_COUNT; ++k) {
+        UnitPrefix second;
+        if (!prefix_ok[k] || !snapshot(h->first + (uintptr_t)k * h->stride, &second, sizeof(second)))
+            ++unread_prefixes;
+        else if (second.type != unit_prefix[k].type || second.next != unit_prefix[k].next ||
+                 ((second.flags ^ unit_prefix[k].flags) & STATE_MASK) != 0) ++changed_prefixes;
+    }
+    roots_read = roots_read && snapshot(EM_HEADER + ROOT_OFFSET, roots_after, sizeof(roots_after));
+    head_ok = roots_read && roots[0] == roots_after[0];
+    second_root_ok = roots_read && roots[1] == roots_after[1];
+}
+
+static void report_link_index(const ModelCatalog *h, uintptr_t p)
+{
+    if (!p) { report_text("nulo"); return; }
+    int k = actor_table_index(h, p);
+    if (k < 0) report_text("fuera");
+    else report_uint((unsigned)k);
+}
+
+static unsigned mask_count(uint64_t bits)
+{
+    unsigned n = 0;
+    while (bits) { bits &= bits - 1; ++n; }
+    return n;
+}
+
+static const char *walk_roster_links(const ModelCatalog *h, uint64_t *linked, int *tail)
+{
+    if (!head_ok) return "cabecera_inestable_o_ilegible";
+    uintptr_t current = roots[0];
+    if (!current) return "sin_cabeza";
+    while (current) {
+        int index = actor_table_index(h, current);
+        if (index < 0) return "enlace_fuera";
+        uint64_t bit = UINT64_C(1) << index;
+        if (*linked & bit) return "ciclo";
+        *linked |= bit;
+        *tail = index;
+        current = unit_prefix[index].next;
+    }
+    return "completa";
+}
+
+typedef struct {
+    int row_valid;
+    uint64_t linked;
+    unsigned joined_lines, omitted, comparable, paired;
+} LinkHistory;
+
+static void compare_joins(LinkHistory *old, uint64_t linked)
+{
+    uint64_t entered = linked & ~old->linked;
+    if (!entered) return;
+    unsigned first = 0;
+    while (first < EM_COUNT && (old->linked & (UINT64_C(1) << first))) ++first;
+    /* entered garantiza al menos una plaza ausente en la fila anterior. */
+    unsigned last = EM_COUNT - 1;
+    while (last > 0 && (old->linked & (UINT64_C(1) << last))) --last;
+    report_text("Altas entre filas comparables: "); report_uint(mask_count(entered));
+    report_text(" primera_y_ultima_sin_marca_previas="); report_uint(first);
+    report_text(","); report_uint(last); report_text("\n");
+    for (unsigned i = 0; i < EM_COUNT; ++i) {
+        if (!(entered & (UINT64_C(1) << i))) continue;
+        if (old->joined_lines >= MAX_JOIN_REPORTS) { ++old->omitted; continue; }
+        ++old->joined_lines;
+        report_text(" alta_plaza="); report_uint(i); report_text(" tipo=");
+        report_entry_type(roster_types[i]); report_text("\n");
+    }
+}
+
+static void report_links_row(const ModelCatalog *h, int li, int ai, LinkHistory *history)
+{
+    report_text("Enlaces ");
+    if (unread_prefixes || changed_prefixes) {
+        report_text("sin comparar | plazas ilegibles,cambiantes=");
+        report_uint(unread_prefixes); report_text(","); report_uint(changed_prefixes); report_text("\n");
+        history->row_valid = 0;
+        return;
+    }
+    uint64_t marked = 0, linked = 0;
+    for (unsigned i = 0; i < EM_COUNT; ++i)
+        if (unit_prefix[i].flags & STATE_MASK) marked |= UINT64_C(1) << i;
+    int tail = -1;
+    const char *state = walk_roster_links(h, &linked, &tail);
+    report_text(state); report_text(" | cabeza,segundo_campo,ultimo=");
+    if (head_ok) report_link_index(h, roots[0]); else report_text("NA");
+    report_text(",");
+    if (second_root_ok) report_link_index(h, roots[1]); else report_text("NA");
+    report_text(",");
+    if (tail < 0) report_text("NA"); else report_uint((unsigned)tail);
+    report_text(" | marcadas,recorridas="); report_uint(mask_count(marked));
+    report_text(","); report_uint(mask_count(linked));
+    int complete = head_ok && tail >= 0 && unit_prefix[tail].next == 0;
+    if (complete) {
+        report_text(" | solo_marca,solo_enlace="); report_uint(mask_count(marked & ~linked));
+        report_text(","); report_uint(mask_count(linked & ~marked));
+    }
+    report_text("\n");
+    /* El recuento solo es comparable si se conoce a Leon y concuerdan los
+       conjuntos enteros. Si Ashley tiene referencia estable, se exige su plaza. */
+    int good = complete && linked == marked && li >= 0 && (linked & (UINT64_C(1) << li)) &&
+               (ai < 0 || (linked & (UINT64_C(1) << ai)));
+    if (good) {
+        ++history->comparable;
+        if (ai >= 0) ++history->paired;
+        if (history->row_valid) compare_joins(history, linked);
+        history->linked = linked;
+    }
+    history->row_valid = good;
+}
+
+static void report_link_detail(const ModelCatalog *h, const UnitPrefix *detail)
+{
+    report_text("Ultima doble lectura estable de las plazas: indice,marca_0x601,enlace_a\n");
+    for (unsigned k = 0; k < EM_COUNT; ++k) {
+        report_uint(k); report_text(","); report_uint(detail[k].flags & STATE_MASK);
+        report_text(","); report_link_index(h, detail[k].next); report_text("\n");
+    }
+}
+
 static const char *trace_actor_roster(void)
 {
     const char *error = begin_read_session();
     if (error) return error;
+    LinkHistory links = {0};
+    unsigned last_detail_row = LOAD_SAMPLES;
+    static UnitPrefix detail[EM_COUNT];
+    ModelCatalog detail_header = {0};
     unsigned generation = 0, rows = 0, stable = 0, pair_rows = 0, valid_rows = 0;
     int continuous = 0, previous_leon = -1, previous_ashley = -1;
     uintptr_t previous_first = 0;
     ProcessClock clock_fn = (ProcessClock)find_service("sceKernelGetProcessTime");
     uint64_t start = clock_fn ? clock_fn() : 0;
+    report_text("Hipotesis: cabeza +32, segundo campo +40, marca +8, siguiente +16.\n");
     report_text("Primer valor de cada plaza. Cero o un tipo repetido no demuestran que la plaza este libre.\n");
     report_text("fila,ms,estado,serie,ref_Leon,ref_Ashley,tipos_Leon,tipos_Ashley,ceros,otros_en_juego,otros_valores,ilegibles\n");
     for (unsigned i = 0; i < LOAD_SAMPLES; ++i) {
@@ -1597,8 +1756,7 @@ static const char *trace_actor_roster(void)
         const char *state = read_roster_header(&h);
         if (!state) {
             refs_ok = snapshot(ACTOR_SLOT_A, refs, sizeof(refs));
-            for (unsigned k = 0; k < EM_COUNT; ++k)
-                roster_types[k] = read_entry_type(h.first + (uintptr_t)k * h.stride);
+            read_roster_links(&h);
             int last_read = snapshot(ACTOR_SLOT_A, after, sizeof(after));
             refs_ok = refs_ok && last_read;
             if (read_roster_header(&end) || !same_catalog(&h, &end)) state = "lista_cambio";
@@ -1606,10 +1764,13 @@ static const char *trace_actor_roster(void)
         if (state) {
             report_text(state); report_text(",NA,NA,NA,NA,NA,NA,NA,NA,NA\n");
             continuous = 0;
+            links.row_valid = 0;
             stable = 0;
         } else {
             if (!continuous || h.first != previous_first) {
                 ++generation;
+                last_detail_row = LOAD_SAMPLES;
+                links.row_valid = 0;
                 stable = 0;
                 for (unsigned k = 0; k < EM_COUNT; ++k) roster_history[k] = (EntryHistory){0};
             }
@@ -1620,6 +1781,12 @@ static const char *trace_actor_roster(void)
             int li = report_roster_ref(refs_ok && refs[0] == after[0], refs[0], LEON_CLASS, &h);
             int ai = report_roster_ref(refs_ok && refs[1] == after[1], refs[1], ASH_CLASS, &h);
             record_roster_entries(i);
+            report_links_row(&h, li, ai, &links);
+            if (!unread_prefixes && !changed_prefixes) {
+                detail_header = h;
+                for (unsigned k = 0; k < EM_COUNT; ++k) detail[k] = unit_prefix[k];
+                last_detail_row = i;
+            }
             if (li >= 0 && ai >= 0 && li != ai) {
                 ++pair_rows;
                 if (li != previous_leon || ai != previous_ashley) stable = 0;
@@ -1629,13 +1796,23 @@ static const char *trace_actor_roster(void)
             previous_ashley = ai;
         }
         if (!i) NotifyStatic(TEX_ICON_SYSTEM, "AHORA carga la partida con Ashley usando el mando 1");
-        if (stable >= 9) break;
+        if (stable >= PAIRED_ROWS_TO_FINISH) break;
     }
     if (generation) report_roster_history(generation);
+    if (last_detail_row != LOAD_SAMPLES) {
+        report_count("Detalle de actividad correspondiente a la fila: ", last_detail_row);
+        report_link_detail(&detail_header, detail);
+    }
+    report_count("Filas con Leon en cadena y concordancia completa de marcas: ", links.comparable);
+    report_count("De esas filas, con Ashley confirmada en cadena: ", links.paired);
+    report_count("Altas omitidas por limite de detalle: ", links.omitted);
     report_count("Filas totales: ", rows);
     report_count("Filas con cabecera comprobada antes y despues: ", valid_rows);
     report_count("Filas con ambos personajes identificados por su referencia: ", pair_rows);
-    if (stable >= 9) return "Listo: Leon y Ashley ubicados durante la carga";
+    if (stable >= PAIRED_ROWS_TO_FINISH) {
+        if (links.paired) return "Listo: hubo concordancia con Leon y Ashley";
+        return "Listo: ambos vistos; revisar marcas y enlaces";
+    }
     if (rows < LOAD_SAMPLES) return "Carga interrumpida: captura parcial";
     if (pair_rows) return "Carga: ambos vistos sin completar la espera";
     return valid_rows ? "Carga: plazas leidas; pareja sin confirmar" : "Carga: sin lista confirmada";
@@ -1671,7 +1848,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.23 - Antes de cargar: pulsa abajo en la cruceta del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.24 - Antes de cargar: pulsa abajo en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -1721,7 +1898,7 @@ static void *check_guest(void *arg)
                    lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160 && ry >= 96 && ry <= 160) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
             if (vertical_tap && down) {
-                start_report("Plazas de personajes durante la carga");
+                start_report("Actividad de las plazas durante la carga");
                 const char *result = trace_actor_roster();
                 finish_report(result, ROSTER_REPORT, ROSTER_REPORT ".part");
             } else if (vertical_tap && up) {
@@ -1778,7 +1955,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v023_parcial.txt\n");
+                report_text("Destino: re4coop_v024_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -1811,10 +1988,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.23 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.24 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.23 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.24 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
