@@ -5,7 +5,7 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - referencia del jugador principal";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000025;
+attr_public uint32_t g_pluginVersion = 0x00000026;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v025.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v025_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v025_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v025.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v026.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v026_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v026_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v026.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,15 +112,15 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v025_jugador.txt"
-#define ROSTER_REPORT "/data/GoldHEN/re4coop_v025_actividad.txt"
-#define TABLE_REPORT "/data/GoldHEN/re4coop_v025_dos_cuerpos.txt"
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v025_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v025_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v025_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v025_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v025_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v025_deslizamiento.txt"
+#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v026_detalle_jugador.txt"
+#define ROSTER_REPORT "/data/GoldHEN/re4coop_v026_actividad.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v026_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v026_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v026_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v026_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v026_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v026_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v026_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -325,7 +325,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.25 | ");
+    report_text("RE4COOP v0.26 | ");
     report_text(title); report_text("\n");
 }
 
@@ -2006,6 +2006,42 @@ static unsigned scan_primary_window(const char *name, uintptr_t start, int at_en
     return writes;
 }
 
+/* Fragmento fijo alrededor de la referencia A observada en v0.25. Incluir
+   el inicio permite leer instrucciones desde un limite conocido en el PC. */
+static int report_primary_context(void)
+{
+    enum { CONTEXT_BYTES = 256, PLAYER_ADDRESS_OFFSET = 32, ROW_BYTES = 16 };
+    static const char hex[] = "0123456789abcdef";
+    static char line[ROW_BYTES * 3];
+    if (!same_text_copy(HISTORIC_PLAYER_INIT, CONTEXT_BYTES)) {
+        report_text("Detalle: las dos copias del fragmento no se pudieron confirmar.\n");
+        return 0;
+    }
+    const uint8_t *p = primary_bytes + PLAYER_ADDRESS_OFFSET;
+    uintptr_t next = HISTORIC_PLAYER_INIT + PLAYER_ADDRESS_OFFSET + 7u;
+    if ((p[0] != 0x48 && p[0] != 0x4c) || p[1] != 0x8d || (p[2] & 0xc7u) != 5u ||
+        (int64_t)next + relative_word(p + 3) != (int64_t)ACTOR_SLOT_A) {
+        report_text("Detalle: la forma de direccion hacia A en el byte 32 no coincide.\n");
+        return 0;
+    }
+    report_count("Inicio relativo a la base del juego (decimal): ", HISTORIC_PLAYER_INIT - 0x400000u);
+    report_count("Bytes de codigo en doble copia: ", CONTEXT_BYTES);
+    report_count("Numero de registro destino, forma LEA en byte 32: ",
+                 ((p[2] >> 3) & 7u) + ((p[0] & 4u) ? 8u : 0u));
+    report_text("Detalle: desplazamiento decimal | bytes hexadecimales\n");
+    for (unsigned off = 0; off < CONTEXT_BYTES; off += ROW_BYTES) {
+        for (unsigned j = 0; j < ROW_BYTES; ++j) {
+            uint8_t value = primary_bytes[off + j];
+            line[3*j] = hex[value >> 4];
+            line[3*j + 1] = hex[value & 15u];
+            line[3*j + 2] = j + 1 == ROW_BYTES ? '\0' : ' ';
+        }
+        report_uint(off); report_text(" | "); report_text(line); report_text("\n");
+    }
+    report_text("Fin del detalle del jugador.\n");
+    return 1;
+}
+
 static const char *inspect_primary_registration(void)
 {
     const char *err = begin_player_read();
@@ -2030,10 +2066,16 @@ static const char *inspect_primary_registration(void)
                             krauser_call, 1, &comparison_windows);
         report_count("Ventanas adicionales de comparacion: ", comparison_windows);
     }
+    int detail = 0;
+    if (shared && leon_call == HISTORIC_PLAYER_INIT)
+        detail = report_primary_context();
+    else
+        report_text("Detalle: las dos clases no confirman el inicio observado en v0.25.\n");
     if (read_roster_header(&after) || !same_catalog(&h, &after) ||
         actor_in_slot(ACTOR_SLOT_A, LEON_CLASS) != leon)
         return "Lectura parcial: cambio de jugador o sala";
     report_text("Coincidencias estaticas; sin traza de ejecucion ni comprobacion del valor almacenado.\n");
+    if (detail) return "Detalle del jugador listo para analizar";
     if (!leon_ok) return "Hito de Leon sin confirmar; revisar informe";
     if (!windows) return "Sin ventanas legibles; revisar informe";
     if (signs) return "Hay indicios de acceso de escritura a la referencia principal";
@@ -2071,7 +2113,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.25 - Con Leon en pantalla: pulsa derecha en la cruceta del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.26 - Con Leon en pantalla: pulsa derecha en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -2186,7 +2228,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v025_parcial.txt\n");
+                report_text("Destino: re4coop_v026_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -2219,10 +2261,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.25 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.26 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.25 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.26 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
