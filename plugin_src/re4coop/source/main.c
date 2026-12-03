@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000145; // 1.45
+attr_public uint32_t g_pluginVersion = 0x00000146; // 1.46
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.45"
+#define RE4COOP_VER_STR "1.46"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -4054,6 +4054,16 @@ static uintptr_t g_cat_arr;             // donde empieza la tabla de fichas
 static uint32_t  g_cat_cnt;
 static uint32_t  g_cat_step;
 static int       g_dial_paso;           // v1.44: cuantas fichas nos hemos alejado de la de Leon
+
+// v1.46: EL BARRIDO. En la prueba de la 1.44 el dial se quedo clavado en la ficha 6 y no
+// habia forma de pasar a la siguiente (siete intentos, todos con el mismo numero). En vez de
+// pelearse con el contador y con el combo, un solo L1+R1+R3 arranca un barrido automatico:
+// prueba las fichas 1, 2, 3... hasta 12, una cada 3 segundos, el solo. Asi da tiempo a mirar
+// a Leon entre ficha y ficha y no hace falta pulsar nada mas.
+#define RE4_BARRIDO_MAX 12
+static int  g_barrido;          // 1 = barrido en marcha
+static int  g_barrido_paso;     // ficha que toca ahora
+static long g_barrido_tick;     // vuelta del bucle en la que toca la siguiente
 static int re4_catalogo_prep(void);     // v1.44: la tabla de fichas se lee mas abajo
 
 static int re4_letra(int c) {
@@ -5305,8 +5315,8 @@ static void *re4_lab_thread(void *arg) {
     int fast = (re4_usleep(1000) == 0) ? 1 : 0;
     unsigned char pb[RE4_PAD_BYTES];
     long total = 10L * 60L * 60L;   // una hora a 10 vueltas por segundo
-    LOGF("\n== LABORATORIO v" RE4COOP_VER_STR ": L1+R1+R3 = siguiente ficha de modelo; "
-         "L1+R1+L3 = volver a Leon ==\n");
+    LOGF("\n== LABORATORIO v" RE4COOP_VER_STR ": L1+R1+R3 = barrido de fichas (12, una "
+         "cada 3 s); L1+R1+L3 = parar y volver a Leon ==\n");
     log_flush();
     for (long i = 0; i < total; i++) {
         if (g_hook_handle >= 0 && g_pad_read != NULL &&
@@ -5318,22 +5328,42 @@ static void *re4_lab_thread(void *arg) {
                 g_combo2_prev = 1;
                 LOGF("\n   combo L1+R1+R3 (botones 0x%08x)\n", (unsigned int)b);
                 log_flush();
-                g_dial_paso++;
-                if (g_dial_paso > 12) {
-                    g_dial_paso = 0;    // tras 12 fichas vuelve a la de Leon y empieza otra vez
-                }
-                re4_dial_aplicar(g_dial_paso);
+                g_barrido = 1;              // v1.46: a partir de aqui va solo
+                g_barrido_paso = 0;
+                g_barrido_tick = i;
+                g_dial_paso = 0;
+                notify_step(7, "barrido: voy a probar 12 fichas, una cada 3 s");
             } else if (!combo) {
                 g_combo2_prev = 0;
             }
             if (combo3 && !g_combo_prev) {
                 g_combo_prev = 1;
-                LOGF("\n   combo L1+R1+L3 (botones 0x%08x): vuelta a Leon\n", (unsigned int)b);
+                LOGF("\n   combo L1+R1+L3 (botones 0x%08x): paro el barrido y vuelvo a Leon\n",
+                     (unsigned int)b);
                 log_flush();
+                g_barrido = 0;
                 g_dial_paso = 0;
                 re4_dial_aplicar(0);
             } else if (!combo3) {
                 g_combo_prev = 0;
+            }
+        }
+        // v1.46: el barrido va solo. Cada 30 vueltas (3 s a 10 vueltas por segundo) pasa a la
+        // ficha siguiente; al terminar la 12, devuelve a Leon la suya.
+        if (g_barrido && (i - g_barrido_tick) >= 30) {
+            g_barrido_tick = i;
+            g_barrido_paso++;
+            g_dial_paso = g_barrido_paso;
+            if (g_barrido_paso > RE4_BARRIDO_MAX) {
+                g_barrido = 0;
+                LOGF("\n   barrido: se acabo, devuelvo a Leon su ficha\n");
+                log_flush();
+                re4_dial_aplicar(0);
+                notify_step(7, "barrido terminado: Leon con su modelo otra vez");
+            } else {
+                LOGF("\n   barrido: ficha %d de %d\n", g_barrido_paso, RE4_BARRIDO_MAX);
+                log_flush();
+                re4_dial_aplicar(g_barrido_paso);
             }
         }
         if (fast) {
