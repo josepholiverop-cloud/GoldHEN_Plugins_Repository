@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000143; // 1.43
+attr_public uint32_t g_pluginVersion = 0x00000144; // 1.44
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.43"
+#define RE4COOP_VER_STR "1.44"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -4053,6 +4053,8 @@ static uintptr_t g_modelo_leon;         // la que llevaba Leon antes del cambio
 static uintptr_t g_cat_arr;             // donde empieza la tabla de fichas
 static uint32_t  g_cat_cnt;
 static uint32_t  g_cat_step;
+static int       g_dial_paso;           // v1.44: cuantas fichas nos hemos alejado de la de Leon
+static int re4_catalogo_prep(void);     // v1.44: la tabla de fichas se lee mas abajo
 
 static int re4_letra(int c) {
     return c >= 0x20 && c < 0x7f;
@@ -4291,6 +4293,139 @@ static void re4_klauser_quitar(void) {
     LOGF("   devuelto: el hueco de Leon vuelve a 0x%llx\n", (unsigned long long)g_modelo_leon);
     log_flush();
     notify_step(7, "Leon tiene otra vez su modelo");
+}
+
+// ==============================================================================
+// v1.44: EL DIAL DE FICHAS
+//
+// La 1.43 buscaba la ficha de Krauser por el TEXTO que lleva dentro. En la prueba no cambio
+// nada: o no habia ninguna ficha con la palabra "Klaus" dentro, o la que habia no era la que
+// el juego usa para dibujar al personaje. Esta version deja de depender de los nombres y tira
+// por los NUMEROS, que es lo unico seguro.
+//
+// Que hace cada pulsacion del combo L1+R1+R3 (mando 2):
+//   1. coge la ficha que lleva Leon, lee SU numero de la tabla y le suma 1 (2, 3, 4...),
+//   2. comprueba que ese numero es una ficha de verdad y que se puede leer,
+//   3. la escribe en el hueco del modelo y REPITE la escritura 15 veces (una cada 100 ms,
+//      o sea durante 1,5 s). Si el juego reescribe ese hueco a cada frame, la repeticion lo
+//      pisa: asi el cambio tiene ocasión de llegar a pantalla,
+//   4. vuelve a leer el hueco y lo apunta en el log. Esa lectura es el dato importante:
+//      - si se quedo con nuestro numero, el sitio es el bueno y lo que falla es otra cosa,
+//      - si ha vuelto al de Leon, el juego reescribe ese hueco y el modelo no se cambia ahi.
+//
+// Con L1+R1+L3 (clic del stick izquierdo) se vuelve a la ficha de Leon y el dial a cero.
+// No se llama a NADA del juego: solo se leen dos punteros y se escribe un numero donde ya
+// habia otro numero de la misma tabla.
+// ==============================================================================
+static void re4_dial_aplicar(int paso) {
+    uintptr_t leon = re4_leon_known();
+    uint64_t mm = 0;
+    uint64_t ahora = 0;
+    uintptr_t base_ficha;
+    uintptr_t objetivo;
+    long idx;
+    long idx_obj;
+    char msg[120];
+
+    if (leon == 0) {
+        LOGF("\n   dial: no encuentro a Leon; nada tocado\n");
+        log_flush();
+        notify_step(7, "dial: no encontre a Leon; nada tocado");
+        return;
+    }
+    if (!re4_qword(leon + (uintptr_t)RE4_MODELO_MGR, &mm) || mm == 0) {
+        LOGF("\n   dial: Leon no tiene el gestor en +0x920; nada tocado\n");
+        log_flush();
+        notify_step(7, "dial: Leon sin gestor; nada tocado");
+        return;
+    }
+    if (!re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &ahora)) {
+        LOGF("\n   dial: no puedo leer el hueco del modelo; nada tocado\n");
+        log_flush();
+        notify_step(7, "dial: no pude leer el modelo; nada tocado");
+        return;
+    }
+    if (g_cat_arr == 0 || g_cat_step == 0) {
+        re4_catalogo_prep();
+    }
+    if (g_cat_arr == 0 || g_cat_step == 0 || g_cat_cnt == 0) {
+        LOGF("\n   dial: no llego a la tabla de fichas; nada tocado\n");
+        log_flush();
+        notify_step(7, "dial: sin tabla de fichas; nada tocado");
+        return;
+    }
+    if (!re4_es_ficha(ahora)) {
+        LOGF("\n   dial: el hueco de Leon vale 0x%llx y NO es una ficha de la tabla; nada tocado\n",
+             (unsigned long long)ahora);
+        log_flush();
+        notify_step(7, "dial: el modelo de Leon no es ficha; nada tocado");
+        return;
+    }
+    if (g_modelo_leon == 0) {
+        g_modelo_leon = (uintptr_t)ahora;
+    }
+    base_ficha = g_modelo_leon;
+    idx = (long)(((uintptr_t)base_ficha - g_cat_arr) / (uintptr_t)g_cat_step);
+    idx_obj = idx + (long)paso;
+    if (paso <= 0 || idx_obj < 0 || idx_obj >= (long)g_cat_cnt) {
+        objetivo = base_ficha;      // volver a Leon
+        idx_obj = idx;
+    } else {
+        objetivo = g_cat_arr + (uintptr_t)((uint64_t)idx_obj * (uint64_t)g_cat_step);
+    }
+    if (!re4_readable((uint64_t)objetivo, 0x40)) {
+        LOGF("\n   dial: la ficha %ld (0x%llx) no se puede leer; nada tocado\n", idx_obj,
+             (unsigned long long)objetivo);
+        log_flush();
+        notify_step(7, "dial: esa ficha no se puede leer; nada tocado");
+        return;
+    }
+    {
+        uint64_t partes = 0;
+        char t1[96];
+        re4_qword(objetivo + 8, &partes);
+        t1[0] = 0;
+        re4_texto_en(objetivo, 0x1a8, t1, (int)sizeof t1);
+        LOGF("\n== DIAL v" RE4COOP_VER_STR ": Leon lleva la ficha %ld (0x%llx); pruebo la %ld "
+             "(0x%llx, partes=%llu) ==\n",
+             idx, (unsigned long long)base_ficha, idx_obj, (unsigned long long)objetivo,
+             (unsigned long long)(partes & 0xffULL));
+        if (t1[0]) {
+            LOGF("   texto dentro de esa ficha: \"%s\"\n", t1);
+        }
+        LOGF("   el hueco del modelo vale 0x%llx antes de escribir\n", (unsigned long long)ahora);
+        log_flush();
+    }
+    snprintf(msg, sizeof msg, "prueba de modelo: ficha %ld (mira el log)", idx_obj);
+    notify_step(7, msg);
+    for (int v = 0; v < 15; v++) {
+        *(volatile uint64_t *)((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO) = (uint64_t)objetivo;
+        re4_usleep(100000);
+        if ((v % 5) == 4) {
+            uint64_t ahora2 = 0;
+            if (re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &ahora2)) {
+                LOGF("   +%d ms: el hueco vale 0x%llx%s\n", (v + 1) * 100,
+                     (unsigned long long)ahora2,
+                     (ahora2 == (uint64_t)objetivo) ? "  (es la nuestra)"
+                                                    : "  (EL JUEGO LA CAMBIA)");
+                log_flush();
+            }
+        }
+    }
+    {
+        uint64_t fin = 0;
+        if (re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &fin)) {
+            LOGF("   el hueco vale 0x%llx al terminar\n", (unsigned long long)fin);
+            if (fin == (uint64_t)objetivo) {
+                LOGF("   VEREDICTO: el hueco SE QUEDO con la ficha %ld.\n", idx_obj);
+                LOGF("   Si Leon no cambia de aspecto, este hueco no es el que dibuja al personaje.\n");
+            } else {
+                LOGF("   VEREDICTO: el juego devolvio el hueco a 0x%llx.\n", (unsigned long long)fin);
+                LOGF("   Escribe por encima aunque insistamos: el modelo no se cambia por aqui.\n");
+            }
+        }
+    }
+    log_flush();
 }
 
 // ==============================================================================
@@ -5025,24 +5160,35 @@ static void *re4_lab_thread(void *arg) {
     int fast = (re4_usleep(1000) == 0) ? 1 : 0;
     unsigned char pb[RE4_PAD_BYTES];
     long total = 10L * 60L * 60L;   // una hora a 10 vueltas por segundo
-    LOGF("\n== LABORATORIO v" RE4COOP_VER_STR ": L1+R1+R3 = modelo de Krauser en Leon ==\n");
+    LOGF("\n== LABORATORIO v" RE4COOP_VER_STR ": L1+R1+R3 = siguiente ficha de modelo; "
+         "L1+R1+L3 = volver a Leon ==\n");
     log_flush();
     for (long i = 0; i < total; i++) {
         if (g_hook_handle >= 0 && g_pad_read != NULL &&
             g_pad_read(g_hook_handle, pb) == 0) {
             uint32_t b = re4_rd32(pb + RE4_PAD_BTN);
             int combo = ((b & RE4_BTN_L1) && (b & RE4_BTN_R1) && (b & RE4_BTN_R3)) ? 1 : 0;
+            int combo3 = ((b & RE4_BTN_L1) && (b & RE4_BTN_R1) && (b & RE4_BTN_L3)) ? 1 : 0;
             if (combo && !g_combo2_prev) {
                 g_combo2_prev = 1;
                 LOGF("\n   combo L1+R1+R3 (botones 0x%08x)\n", (unsigned int)b);
                 log_flush();
-                if (!g_spawn_done) {
-                    re4_spawn_klauser();
-                } else {
-                    re4_klauser_quitar();
+                g_dial_paso++;
+                if (g_dial_paso > 12) {
+                    g_dial_paso = 0;    // tras 12 fichas vuelve a la de Leon y empieza otra vez
                 }
+                re4_dial_aplicar(g_dial_paso);
             } else if (!combo) {
                 g_combo2_prev = 0;
+            }
+            if (combo3 && !g_combo_prev) {
+                g_combo_prev = 1;
+                LOGF("\n   combo L1+R1+L3 (botones 0x%08x): vuelta a Leon\n", (unsigned int)b);
+                log_flush();
+                g_dial_paso = 0;
+                re4_dial_aplicar(0);
+            } else if (!combo3) {
+                g_combo_prev = 0;
             }
         }
         if (fast) {
@@ -5578,11 +5724,11 @@ static void *re4_scan_thread(void *arg) {
                 log_flush();
             }
 #else
-            notify_step(5, "LISTO: mando 2 mueve a Leon; L1+R1+R3 = Krauser de piel");
+            notify_step(5, "LISTO: mando 2 mueve a Leon; L1+R1+R3 = probar modelo");
             // v1.43: el gancho pasivo de la 1.42 sigue igual (mando 2 suma sus botones y
             // ejes al mando del juego, como la v1.20 que funciono sin caidas). Se anade un
             // unico hilo ligero que solo mira el mando 2 para el combo del modelo.
-            LOGF("   v1.43: gancho pasivo + laboratorio del modelo (sin busquedas)\n");
+            LOGF("   v1.44: gancho pasivo + dial de fichas de modelo (sin busquedas)\n");
             {
                 void *th = NULL;
                 int r = re4_thread_create(&th, NULL, re4_lab_thread, NULL, "re4coop_lab");
