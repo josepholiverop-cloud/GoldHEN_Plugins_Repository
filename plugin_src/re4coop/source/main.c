@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - referencia del jugador principal";
+attr_public const char *g_pluginDesc = "RE4 coop - gestor de personajes de historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000026;
+attr_public uint32_t g_pluginVersion = 0x00000027;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v026.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v026_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v026_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v026.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v027.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v027_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v027_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v027.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,15 +112,16 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v026_detalle_jugador.txt"
-#define ROSTER_REPORT "/data/GoldHEN/re4coop_v026_actividad.txt"
-#define TABLE_REPORT "/data/GoldHEN/re4coop_v026_dos_cuerpos.txt"
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v026_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v026_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v026_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v026_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v026_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v026_deslizamiento.txt"
+#define MANAGER_REPORT "/data/GoldHEN/re4coop_v027_gestor.txt"
+#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v027_detalle_jugador.txt"
+#define ROSTER_REPORT "/data/GoldHEN/re4coop_v027_actividad.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v027_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v027_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v027_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v027_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v027_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v027_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v027_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -325,7 +326,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.26 | ");
+    report_text("RE4COOP v0.27 | ");
     report_text(title); report_text("\n");
 }
 
@@ -2006,13 +2007,28 @@ static unsigned scan_primary_window(const char *name, uintptr_t start, int at_en
     return writes;
 }
 
+static void report_code_rows(const uint8_t *bytes, size_t n, unsigned first)
+{
+    static const char hex[] = "0123456789abcdef";
+    enum { ROW = 16 };
+    static char line[ROW * 3];
+    for (size_t off = 0; off < n; off += ROW) {
+        size_t len = n - off < ROW ? n - off : ROW;
+        for (size_t j = 0; j < len; ++j) {
+            uint8_t value = bytes[off + j];
+            line[3 * j] = hex[value >> 4];
+            line[3 * j + 1] = hex[value & 15u];
+            line[3 * j + 2] = j + 1 == len ? 0 : ' ';
+        }
+        report_uint(first + (unsigned)off); report_text(" | "); report_text(line); report_text("\n");
+    }
+}
+
 /* Fragmento fijo alrededor de la referencia A observada en v0.25. Incluir
    el inicio permite leer instrucciones desde un limite conocido en el PC. */
 static int report_primary_context(void)
 {
-    enum { CONTEXT_BYTES = 256, PLAYER_ADDRESS_OFFSET = 32, ROW_BYTES = 16 };
-    static const char hex[] = "0123456789abcdef";
-    static char line[ROW_BYTES * 3];
+    enum { CONTEXT_BYTES = 256, PLAYER_ADDRESS_OFFSET = 32 };
     if (!same_text_copy(HISTORIC_PLAYER_INIT, CONTEXT_BYTES)) {
         report_text("Detalle: las dos copias del fragmento no se pudieron confirmar.\n");
         return 0;
@@ -2029,15 +2045,7 @@ static int report_primary_context(void)
     report_count("Numero de registro destino, forma LEA en byte 32: ",
                  ((p[2] >> 3) & 7u) + ((p[0] & 4u) ? 8u : 0u));
     report_text("Detalle: desplazamiento decimal | bytes hexadecimales\n");
-    for (unsigned off = 0; off < CONTEXT_BYTES; off += ROW_BYTES) {
-        for (unsigned j = 0; j < ROW_BYTES; ++j) {
-            uint8_t value = primary_bytes[off + j];
-            line[3*j] = hex[value >> 4];
-            line[3*j + 1] = hex[value & 15u];
-            line[3*j + 2] = j + 1 == ROW_BYTES ? '\0' : ' ';
-        }
-        report_uint(off); report_text(" | "); report_text(line); report_text("\n");
-    }
+    report_code_rows(primary_bytes, CONTEXT_BYTES, 0);
     report_text("Fin del detalle del jugador.\n");
     return 1;
 }
@@ -2082,6 +2090,133 @@ static const char *inspect_primary_registration(void)
     return "Sin indicio de escritura a A en las formas leidas";
 }
 
+/* La posicion de la operacion que construye una entidad es una hipotesis.
+   Solo se leen dos entradas del gestor real de la sala; no se invocan. */
+enum { METHOD_SLOTS = 12, METHOD_LIMIT = 3072, METHOD_STEP = 512, METHOD_PREFIX = 384 };
+
+static int actor_manager_name(uintptr_t type)
+{
+    static const char expected[] = "6cEmMgr";
+    static char name[sizeof(expected)];
+    if (!read_type_label(type, name, sizeof(name))) return 0;
+    for (size_t i = 0; i < sizeof(name); ++i)
+        if (name[i] != expected[i]) return 0;
+    return 1;
+}
+
+static const char *known_scene_type(uintptr_t table)
+{
+    static const struct { uintptr_t address; const char *label; } types[] = {
+        {LEON_CLASS, "Leon"}, {ASH_CLASS, "Ashley"}, {KRAUSER_CLASS, "Krauser"},
+        {0x400000u + 9577464u, "puerta"}, {0x400000u + 9577296u, "caja"},
+        {0x400000u + 9578672u, "antorcha"}, {0x400000u + 9579056u, "ventana"}
+    };
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
+        if (table == types[i].address || table == types[i].address - 16u) return types[i].label;
+    return NULL;
+}
+
+static size_t method_span(uintptr_t start, const uintptr_t *methods, unsigned count)
+{
+    size_t span = 0;
+    for (unsigned i = 0; i < game.count; ++i) {
+        const Segment *s = &game.seg[i];
+        if ((s->prot & 5) == 5 && start >= s->address && start - s->address < s->size) {
+            span = s->size - (start - s->address);
+            break;
+        }
+    }
+    if (span > METHOD_LIMIT) span = METHOD_LIMIT;
+    for (unsigned i = 0; i < count; ++i)
+        if (methods[i] > start && methods[i] - start < span) span = methods[i] - start;
+    return span;
+}
+
+static int inspect_method(unsigned index, const uintptr_t *methods, unsigned count)
+{
+    uintptr_t start = methods[index];
+    size_t span = method_span(start, methods, count);
+    unsigned copies = 0, matches = 0, details = 0;
+    report_count("Entrada candidata: ", index);
+    report_count("Inicio relativo al ejecutable: ", (unsigned)(start - 0x400000u));
+    report_count("Limite de lectura en bytes: ", (unsigned)span);
+    for (size_t off = 0; off < span; off += METHOD_STEP) {
+        if (should_stop()) return 0;
+        size_t remaining = span - off;
+        size_t step = remaining < METHOD_STEP ? remaining : METHOD_STEP;
+        size_t n = remaining < METHOD_STEP + 6u ? remaining : METHOD_STEP + 6u;
+        if (!same_text_copy(start + off, n)) {
+            report_count(" Sin copia estable en el desplazamiento: ", (unsigned)off);
+            continue;
+        }
+        copies += (unsigned)step;
+        if (off == 0) report_code_rows(primary_bytes, n < METHOD_PREFIX ? n : METHOD_PREFIX, 0);
+        for (size_t j = 0; j < step; ++j) {
+            const uint8_t *p = primary_bytes + j;
+            uintptr_t pc = start + off + j, target;
+            const char *label;
+            if (j + 5 <= n && (p[0] == 0xe8 || p[0] == 0xe9)) {
+                target = (uintptr_t)((int64_t)pc + 5 + relative_word(p + 1));
+                if (target > LEON_CLASS_SITE || LEON_CLASS_SITE - target > 48) continue;
+                label = "destino_cerca_del_hito_Leon";
+            } else if (j + 7 <= n && (p[0] == 0x48 || p[0] == 0x4c) &&
+                       p[1] == 0x8d && (p[2] & 0xc7u) == 5) {
+                target = (uintptr_t)((int64_t)pc + 7 + relative_word(p + 3));
+                label = known_scene_type(target);
+                if (!label) continue;
+            } else continue;
+            ++matches;
+            if (matches > 24) continue;
+            report_text(" patron="); report_text(label);
+            report_text(" byte="); report_uint((unsigned)(off + j));
+            report_text(" destino_rel="); report_uint((unsigned)(target - 0x400000u)); report_text("\n");
+            if (off + j >= METHOD_PREFIX && details < 2) {
+                size_t from = j < 16 ? 0 : j - 16;
+                size_t len = n - from < 48 ? n - from : 48;
+                report_code_rows(primary_bytes + from, len, (unsigned)(off + from));
+                ++details;
+            }
+        }
+    }
+    report_count(" Bytes de inicio cubiertos: ", copies);
+    report_count(" Coincidencias de patrones: ", matches);
+    return span && copies == span;
+}
+
+static const char *inspect_actor_manager(void)
+{
+    const char *error = begin_player_read();
+    if (error) return error;
+    ModelCatalog h, end;
+    if (leon_slot != ACTOR_SLOT_A || read_roster_header(&h) || actor_table_index(&h, leon) != 0 ||
+        !actor_manager_name(h.type)) return "Gestor o jugador principal sin confirmar";
+    uintptr_t previous_call;
+    if (!class_landmark("Hito Leon", LEON_CLASS_SITE, LEON_CLASS, &previous_call) ||
+        previous_call != HISTORIC_PLAYER_INIT) return "Referencia de clase de Leon sin confirmar";
+
+    static uintptr_t methods[METHOD_SLOTS], check[METHOD_SLOTS];
+    if (!table_bytes_in_game(h.type, sizeof(methods)) || !snapshot(h.type, methods, sizeof(methods)))
+        return "Tabla de metodos ilegible";
+    unsigned count = 0, attempted = 0, complete = 0;
+    while (count < METHOD_SLOTS && game_text(methods[count], 1)) {
+        report_text("entrada="); report_uint(count);
+        report_text(" inicio_rel="); report_uint((unsigned)(methods[count] - 0x400000u)); report_text("\n");
+        ++count;
+    }
+    for (unsigned i = 6; i < count && i <= 7; ++i) {
+        if (i == 7 && methods[i] == methods[6]) { report_text("6 y 7 comparten destino.\n"); continue; }
+        ++attempted;
+        complete += (unsigned)inspect_method(i, methods, count);
+    }
+    if (read_roster_header(&end) || !same_catalog(&h, &end) || actor_in_slot(ACTOR_SLOT_A, LEON_CLASS) != leon ||
+        !snapshot(h.type, check, sizeof(check))) return "Captura parcial: cambio de sala o gestor";
+    for (unsigned i = 0; i < METHOD_SLOTS; ++i)
+        if (methods[i] != check[i]) return "Captura parcial: la tabla cambio";
+    if (!attempted) return "Sin entradas candidatas en la tabla comprobada";
+    if (complete != attempted) return "Lectura parcial de las entradas del gestor";
+    return "Lista la lectura del gestor de personajes";
+}
+
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
 static float stick_turn(int rx)
 {
@@ -2101,8 +2236,7 @@ static void *check_guest(void *arg)
     int ready = 0;
     int armed = 0;
     int r3_was_down = 0;
-    unsigned previous_vertical = 0;
-    int right_was_down = 0;
+    unsigned previous_vertical = 0, previous_horizontal = 0;
     int model_combo_was_down = 0;
     int left_centered = 0;
     while (!should_stop()) {
@@ -2113,14 +2247,14 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.26 - Con Leon en pantalla: pulsa derecha en la cruceta del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.27 - Con Leon en pantalla: pulsa izquierda en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
             if (owned) pad_close(handle);
             handle = -1;
             previous_vertical = 0;
-            right_was_down = 0;
+            previous_horizontal = 0;
             owned = 0;
             armed = 0;
             left_centered = 0;
@@ -2133,8 +2267,10 @@ static void *check_guest(void *arg)
         const int ry = state[7];
         const unsigned vertical = state[0] & 0x50u;
         const int right = (state[0] & 0xf0u) == 0x20u;
-        const int right_tap = right && !right_was_down;
-        right_was_down = (state[0] & 0x20u) != 0;
+        const int left = (state[0] & 0xf0u) == 0x80u;
+        const int right_tap = right && !(previous_horizontal & 0x20u);
+        const int left_tap = left && !(previous_horizontal & 0x80u);
+        previous_horizontal = state[0] & 0xa0u;
         const int up = vertical == 0x10u;
         const int down = vertical == 0x40u;
         const int vertical_tap = (previous_vertical & vertical) == 0;
@@ -2163,10 +2299,14 @@ static void *check_guest(void *arg)
             left_centered = 0;
         } else if (!armed) {
             if (!r3 && radians == 0.0f && ry >= 96 && ry <= 160) armed = 1;
-        } else if ((up || down || right) && !r3 && !l3 && !shoulders && radians == 0.0f &&
+        } else if ((up || down || right || left) && !r3 && !l3 && !shoulders && radians == 0.0f &&
                    lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160 && ry >= 96 && ry <= 160) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
-            if (right_tap) {
+            if (left_tap) {
+                start_report("Gestor de personajes de la sala");
+                const char *result = inspect_actor_manager();
+                finish_report(result, MANAGER_REPORT, MANAGER_REPORT ".part");
+            } else if (right_tap) {
                 start_report("Referencia del jugador principal");
                 const char *result = inspect_primary_registration();
                 finish_report(result, PRIMARY_REPORT, PRIMARY_REPORT ".part");
@@ -2228,7 +2368,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v026_parcial.txt\n");
+                report_text("Destino: re4coop_v027_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -2261,10 +2401,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.26 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.27 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.26 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.27 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
