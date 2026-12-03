@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - gestor de personajes de historia";
+attr_public const char *g_pluginDesc = "RE4 coop - ruta de Leon en historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000027;
+attr_public uint32_t g_pluginVersion = 0x00000028;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v027.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v027_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v027_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v027.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v028.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v028_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v028_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v028.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,16 +112,16 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define MANAGER_REPORT "/data/GoldHEN/re4coop_v027_gestor.txt"
-#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v027_detalle_jugador.txt"
-#define ROSTER_REPORT "/data/GoldHEN/re4coop_v027_actividad.txt"
-#define TABLE_REPORT "/data/GoldHEN/re4coop_v027_dos_cuerpos.txt"
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v027_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v027_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v027_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v027_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v027_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v027_deslizamiento.txt"
+#define MANAGER_REPORT "/data/GoldHEN/re4coop_v028_ruta_leon.txt"
+#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v028_detalle_jugador.txt"
+#define ROSTER_REPORT "/data/GoldHEN/re4coop_v028_actividad.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v028_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v028_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v028_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v028_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v028_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v028_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v028_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -326,7 +326,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.27 | ");
+    report_text("RE4COOP v0.28 | ");
     report_text(title); report_text("\n");
 }
 
@@ -2183,6 +2183,91 @@ static int inspect_method(unsigned index, const uintptr_t *methods, unsigned cou
     return span && copies == span;
 }
 
+/* Direcciones y limites del TXT de la v0.27 para CUSA04885 01.01. */
+enum {
+    ROOM_METHOD = 0x493b20, SYSTEM_SLOT = 0xe9aa88, SELECTOR_FIELD = 0x502c,
+    ALT_SLOT = 0xea5b30, ROUTE_BEGIN = 0x585, ROUTE_END = 0x634,
+    LEON_TRANSFER = 1575, LEON_DEST = LEON_CLASS_SITE - 15
+};
+
+static int read_room_selector(uintptr_t *system, uint8_t *value)
+{
+    return table_bytes_in_game(SYSTEM_SLOT, sizeof(*system)) &&
+           snapshot(SYSTEM_SLOT, system, sizeof(*system)) &&
+           *system >= 0x400000u && *system < 0x80000000000ULL - SELECTOR_FIELD &&
+           (*system & 7u) == 0 && snapshot(*system + SELECTOR_FIELD, value, sizeof(*value));
+}
+
+static int report_room_selector(void)
+{
+    /* Bloque del tipo cero en +61, incluidos ambos destinos de la decision. */
+    static const uint8_t expected[] = {
+        0x48,0x8d,0x05,0x24,0x6f,0xa0,0x00, 0x48,0x8b,0x00,
+        0x0f,0xb6,0x80,0x2c,0x50,0x00,0x00, 0x8d,0x48,0xfe, 0x83,0xf9,0x04,
+        0x0f,0x83,0xb0,0x05,0x00,0x00, 0x48,0x8d,0x05,0xaf,0x1f,0xa1,0x00,
+        0xe9,0xdd,0x00,0x00,0x00
+    };
+    if (!same_text_copy(ROOM_METHOD + 61, sizeof(expected))) {
+        report_text("Bloque del selector ilegible.\n"); return 0;
+    }
+    for (size_t i = 0; i < sizeof(expected); ++i) {
+        if (primary_bytes[i] != expected[i]) {
+            report_text("El bloque del selector difiere del TXT anterior.\n"); return 0;
+        }
+    }
+    uintptr_t system_a, system_b;
+    uint8_t a, b;
+    if (!read_room_selector(&system_a, &a)) {
+        report_text("Primera lectura del selector incompleta.\n"); return 0;
+    }
+    report_count("Selector en partida, primera lectura = ", a);
+    if (wait_us(50000) != 0 || should_stop() || !read_room_selector(&system_b, &b)) {
+        report_text("Segunda lectura del selector incompleta.\n"); return 0;
+    }
+    report_count("Selector en partida, segunda lectura = ", b);
+    if (a != b || system_a != system_b) {
+        report_text("El valor o su origen cambio entre las dos lecturas.\n"); return 0;
+    }
+    if (a < 2 || a > 5) {
+        report_text("Con ese valor, el tipo cero saltaria al byte 1546.\n"); return 1;
+    }
+    report_text("Con ese valor, el tipo cero seguiria el camino indirecto.\n");
+    uintptr_t target, check;
+    if (!table_bytes_in_game(ALT_SLOT, sizeof(target)) ||
+        !snapshot(ALT_SLOT, &target, sizeof(target)) || !same_text_copy(target, 48) ||
+        !snapshot(ALT_SLOT, &check, sizeof(check)) || target != check) {
+        report_text("Destino indirecto sin confirmar.\n"); return 0;
+    }
+    report_count("Destino indirecto relativo al ejecutable = ", (unsigned)(target - 0x400000u));
+    report_code_rows(primary_bytes, 48, 0);
+    return 1;
+}
+
+static int report_leon_route(size_t span)
+{
+    enum { DEST_BYTES = 128 };
+    if (span < ROUTE_END) { report_text("Tramo fuera de los limites de la entrada.\n"); return 0; }
+    int selection_ok = report_room_selector();
+    if (should_stop() || !same_text_copy(ROOM_METHOD + ROUTE_BEGIN, ROUTE_END - ROUTE_BEGIN)) {
+        report_text("Tramo cercano a Leon ilegible o cambiante.\n"); return 0;
+    }
+    report_text("Tramo final, posiciones desde la entrada 7\n");
+    report_code_rows(primary_bytes, ROUTE_END - ROUTE_BEGIN, ROUTE_BEGIN);
+    const uint8_t *p = primary_bytes + (LEON_TRANSFER - ROUTE_BEGIN);
+    if ((p[0] != 0xe8 && p[0] != 0xe9) ||
+        ROOM_METHOD + LEON_TRANSFER + 5 + relative_word(p + 1) != LEON_DEST) {
+        report_text("El patron de destino del byte 1575 difiere del TXT anterior.\n"); return 0;
+    }
+    report_text(p[0] == 0xe8 ? "Patron en 1575 = E8\n" : "Patron en 1575 = E9\n");
+    if (!same_text_copy(LEON_DEST, DEST_BYTES)) {
+        report_text("Comienzo del destino ilegible o cambiante.\n"); return 0;
+    }
+    report_count("Destino relativo al ejecutable = ", LEON_DEST - 0x400000u);
+    report_text("Comienzo del destino, posiciones desde el byte cero\n");
+    report_code_rows(primary_bytes, DEST_BYTES, 0);
+    return selection_ok;
+}
+
 static const char *inspect_actor_manager(void)
 {
     const char *error = begin_player_read();
@@ -2208,13 +2293,18 @@ static const char *inspect_actor_manager(void)
         ++attempted;
         complete += (unsigned)inspect_method(i, methods, count);
     }
+    int route_ok = 0;
+    if (count > 7 && methods[7] == ROOM_METHOD && !should_stop())
+        route_ok = report_leon_route(method_span(ROOM_METHOD, methods, count));
+    else
+        report_text("Entrada 7 de la captura anterior sin confirmar.\n");
     if (read_roster_header(&end) || !same_catalog(&h, &end) || actor_in_slot(ACTOR_SLOT_A, LEON_CLASS) != leon ||
         !snapshot(h.type, check, sizeof(check))) return "Captura parcial: cambio de sala o gestor";
     for (unsigned i = 0; i < METHOD_SLOTS; ++i)
         if (methods[i] != check[i]) return "Captura parcial: la tabla cambio";
     if (!attempted) return "Sin entradas candidatas en la tabla comprobada";
-    if (complete != attempted) return "Lectura parcial de las entradas del gestor";
-    return "Lista la lectura del gestor de personajes";
+    if (complete != attempted || !route_ok) return "Lectura parcial de la ruta de Leon";
+    return "Lista la lectura de la ruta de Leon";
 }
 
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
@@ -2247,7 +2337,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.27 - Con Leon en pantalla: pulsa izquierda en la cruceta del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.28 - Con Leon en pantalla: pulsa izquierda en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -2303,7 +2393,7 @@ static void *check_guest(void *arg)
                    lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160 && ry >= 96 && ry <= 160) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
             if (left_tap) {
-                start_report("Gestor de personajes de la sala");
+                start_report("Ruta de Leon en la sala");
                 const char *result = inspect_actor_manager();
                 finish_report(result, MANAGER_REPORT, MANAGER_REPORT ".part");
             } else if (right_tap) {
@@ -2368,7 +2458,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v027_parcial.txt\n");
+                report_text("Destino: re4coop_v028_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -2401,10 +2491,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.27 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.28 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.27 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.28 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
