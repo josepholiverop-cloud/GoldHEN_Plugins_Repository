@@ -7,11 +7,11 @@
 attr_public const char *g_pluginName = "re4coop";
 attr_public const char *g_pluginDesc = "RE4 coop - mando 2 al juego";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000144; // 1.44
+attr_public uint32_t g_pluginVersion = 0x00000145; // 1.45
 
 // Version en texto: sale en CADA mensaje de pantalla y en la cabecera de los logs.
 // Ojo: si cambias la version, cambia tambien el numero de arriba. Nada mas.
-#define RE4COOP_VER_STR "1.44"
+#define RE4COOP_VER_STR "1.45"
 
 // v1.19: MODO JUEGO. En vez de hacer el reconocimiento (que tarda minutos y pide cosas por
 // pantalla), el plugin abre los mandos, engancha el mando 2 a la entrada del juego y ya esta:
@@ -4317,6 +4317,114 @@ static void re4_klauser_quitar(void) {
 // No se llama a NADA del juego: solo se leen dos punteros y se escribe un numero donde ya
 // habia otro numero de la misma tabla.
 // ==============================================================================
+// ==============================================================================
+// v1.45: LOS HUECOS CON FICHA
+//
+// La prueba de la 1.44 dejo un dato claro en el log:
+//   VEREDICTO: el hueco SE QUEDO con la ficha 6.
+// El juego NO devuelve ese hueco a la ficha de Leon: nuestra escritura se queda. Y aun asi
+// Leon no cambia de aspecto. Conclusion: ese hueco guarda la ficha, pero no es el que el
+// juego mira para dibujar al personaje; tiene que haber OTRA casilla con una ficha dentro.
+//
+// Asi que la 1.45 deja de adivinar el sitio: busca en el objeto de Leon (y en su gestor de
+// modelos) TODAS las casillas que tengan dentro una ficha del catalogo, las apunta en el log
+// y escribe la ficha nueva en todas a la vez. Sigue sin llamar a nada del juego: solo lee y
+// escribe numeros donde ya habia numeros del mismo tipo.
+//
+// Y arregla un fallo que salio al cargar tu partida del guardado de Krauser: la tabla de
+// fichas se leia UNA vez al arrancar y luego se quedaba vieja, asi que el dial decia cosas
+// como "el hueco de Leon vale 0x200fc0c00 y NO es una ficha de la tabla" (si lo era: es la
+// ficha 4). Ahora se relee en cada pulsacion.
+// ==============================================================================
+#define RE4_HUECOS_MAX 24
+
+typedef struct {
+    uintptr_t base;         // objeto donde esta la casilla (Leon o su gestor)
+    uintptr_t off;          // a que altura del objeto
+    uint64_t  antes;        // lo que valia antes de que la tocasemos nosotros
+    int       es_gestor;    // 1 si esta en [Leon+0x920]
+} Re4Hueco;
+
+static Re4Hueco g_huecos[RE4_HUECOS_MAX];
+static int      g_nhuecos;
+static int      g_huecos_guardados;   // los "antes" ya son los buenos (los de Leon)
+
+// Relee la tabla de fichas desde el juego. Al cambiar de sala o cargar partida el juego
+// cambia de sitio su gestor de modelos, y la tabla de antes deja de valer.
+static void re4_catalogo_refrescar(void) {
+    uintptr_t reg = re4_lea_target(g_base + RE4_REG_LEA);
+    uint64_t arrv = 0;
+    uint32_t cnt = 0;
+    uint32_t step = 0;
+
+    if (reg == 0 || !re4_qword(reg + 8, &arrv) || arrv == 0) {
+        return;
+    }
+    cnt = re4_dword(reg + 0x10);
+    step = re4_dword(reg + 0x14);
+    if (cnt == 0 || cnt > 2000 || step < 0x20 || step > 0x1000) {
+        return;
+    }
+    if ((uintptr_t)arrv == g_cat_arr && cnt == g_cat_cnt && step == g_cat_step) {
+        return;
+    }
+    LOGF("   tabla de fichas: %u fichas de %u bytes desde 0x%llx (antes tenia 0x%llx)\n",
+         cnt, step, (unsigned long long)((uintptr_t)arrv - g_base),
+         (unsigned long long)(g_cat_arr ? (g_cat_arr - g_base) : 0));
+    g_cat_arr = (uintptr_t)arrv;
+    g_cat_cnt = cnt;
+    g_cat_step = step;
+}
+
+// Busca en Leon y en su gestor todas las casillas que lleven una ficha del catalogo.
+static void re4_huecos_buscar(uintptr_t leon, uintptr_t mm) {
+    uintptr_t bases[2];
+    int gestor[2];
+
+    g_nhuecos = 0;
+    bases[0] = leon;
+    gestor[0] = 0;
+    bases[1] = mm;
+    gestor[1] = 1;
+    for (int b = 0; b < 2; b++) {
+        uintptr_t fin = (b == 0) ? (uintptr_t)0x1200 : (uintptr_t)0x200;
+        for (uintptr_t off = 0; off < fin && g_nhuecos < RE4_HUECOS_MAX; off += 8) {
+            uint64_t v = 0;
+            if (!re4_readable((uint64_t)(bases[b] + off), 8)) {
+                break;
+            }
+            if (!re4_qword(bases[b] + off, &v)) {
+                break;
+            }
+            if (!re4_es_ficha(v)) {
+                continue;
+            }
+            g_huecos[g_nhuecos].base = bases[b];
+            g_huecos[g_nhuecos].off = off;
+            g_huecos[g_nhuecos].antes = v;
+            g_huecos[g_nhuecos].es_gestor = gestor[b];
+            // si ya lo teniamos apuntado, el "antes" bueno es el de la primera vez
+            if (g_huecos_guardados) {
+                for (int k = 0; k < g_nhuecos; k++) {
+                    if (g_huecos[k].base == bases[b] && g_huecos[k].off == off) {
+                        g_huecos[g_nhuecos].antes = g_huecos[k].antes;
+                        break;
+                    }
+                }
+            }
+            g_nhuecos++;
+        }
+    }
+    LOGF("   casillas con ficha dentro: %d", g_nhuecos);
+    for (int i = 0; i < g_nhuecos; i++) {
+        LOGF("%s%s+0x%llx=0x%llx", (i == 0) ? " " : ", ",
+             g_huecos[i].es_gestor ? "gestor" : "leon",
+             (unsigned long long)g_huecos[i].off,
+             (unsigned long long)g_huecos[i].antes);
+    }
+    LOGF("\n");
+}
+
 static void re4_dial_aplicar(int paso) {
     uintptr_t leon = re4_leon_known();
     uint64_t mm = 0;
@@ -4345,8 +4453,10 @@ static void re4_dial_aplicar(int paso) {
         notify_step(7, "dial: no pude leer el modelo; nada tocado");
         return;
     }
+    re4_catalogo_refrescar();
     if (g_cat_arr == 0 || g_cat_step == 0) {
         re4_catalogo_prep();
+        re4_catalogo_refrescar();
     }
     if (g_cat_arr == 0 || g_cat_step == 0 || g_cat_cnt == 0) {
         LOGF("\n   dial: no llego a la tabla de fichas; nada tocado\n");
@@ -4380,15 +4490,19 @@ static void re4_dial_aplicar(int paso) {
         notify_step(7, "dial: esa ficha no se puede leer; nada tocado");
         return;
     }
+    re4_huecos_buscar(leon, (uintptr_t)mm);
+    if (paso > 0) {
+        g_huecos_guardados = 1;    // ya tenemos los "antes" de Leon apuntados
+    }
     {
         uint64_t partes = 0;
         char t1[96];
         re4_qword(objetivo + 8, &partes);
         t1[0] = 0;
         re4_texto_en(objetivo, 0x1a8, t1, (int)sizeof t1);
-        LOGF("\n== DIAL v" RE4COOP_VER_STR ": Leon lleva la ficha %ld (0x%llx); pruebo la %ld "
-             "(0x%llx, partes=%llu) ==\n",
-             idx, (unsigned long long)base_ficha, idx_obj, (unsigned long long)objetivo,
+        LOGF("\n== DIAL v" RE4COOP_VER_STR " paso %d: Leon lleva la ficha %ld (0x%llx); "
+             "pruebo la %ld (0x%llx, partes=%llu) ==\n",
+             paso, idx, (unsigned long long)base_ficha, idx_obj, (unsigned long long)objetivo,
              (unsigned long long)(partes & 0xffULL));
         if (t1[0]) {
             LOGF("   texto dentro de esa ficha: \"%s\"\n", t1);
@@ -4399,30 +4513,61 @@ static void re4_dial_aplicar(int paso) {
     snprintf(msg, sizeof msg, "prueba de modelo: ficha %ld (mira el log)", idx_obj);
     notify_step(7, msg);
     for (int v = 0; v < 15; v++) {
-        *(volatile uint64_t *)((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO) = (uint64_t)objetivo;
+        for (int i = 0; i < g_nhuecos; i++) {
+            uint64_t pon = (uint64_t)objetivo;
+            if (paso <= 0 && g_huecos_guardados) {
+                pon = g_huecos[i].antes;   // al volver, cada casilla recupera lo suyo
+            }
+            *(volatile uint64_t *)(g_huecos[i].base + g_huecos[i].off) = pon;
+        }
         re4_usleep(100000);
         if ((v % 5) == 4) {
-            uint64_t ahora2 = 0;
-            if (re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &ahora2)) {
-                LOGF("   +%d ms: el hueco vale 0x%llx%s\n", (v + 1) * 100,
-                     (unsigned long long)ahora2,
-                     (ahora2 == (uint64_t)objetivo) ? "  (es la nuestra)"
-                                                    : "  (EL JUEGO LA CAMBIA)");
-                log_flush();
+            int nuestras = 0;
+            int otras = 0;
+            for (int i = 0; i < g_nhuecos; i++) {
+                uint64_t v2 = 0;
+                uint64_t quiero = (paso <= 0 && g_huecos_guardados)
+                                      ? g_huecos[i].antes : (uint64_t)objetivo;
+                if (!re4_qword(g_huecos[i].base + g_huecos[i].off, &v2)) {
+                    continue;
+                }
+                if (v2 == quiero) {
+                    nuestras++;
+                } else {
+                    otras++;
+                }
             }
+            LOGF("   +%d ms: %d de %d casillas con lo nuestro, %d cambiadas por el juego\n",
+                 (v + 1) * 100, nuestras, g_nhuecos, otras);
+            log_flush();
         }
     }
     {
-        uint64_t fin = 0;
-        if (re4_qword((uintptr_t)mm + (uintptr_t)RE4_MODELO_HUECO, &fin)) {
-            LOGF("   el hueco vale 0x%llx al terminar\n", (unsigned long long)fin);
-            if (fin == (uint64_t)objetivo) {
-                LOGF("   VEREDICTO: el hueco SE QUEDO con la ficha %ld.\n", idx_obj);
-                LOGF("   Si Leon no cambia de aspecto, este hueco no es el que dibuja al personaje.\n");
-            } else {
-                LOGF("   VEREDICTO: el juego devolvio el hueco a 0x%llx.\n", (unsigned long long)fin);
-                LOGF("   Escribe por encima aunque insistamos: el modelo no se cambia por aqui.\n");
+        int nuestras = 0;
+        int otras = 0;
+        for (int i = 0; i < g_nhuecos; i++) {
+            uint64_t v2 = 0;
+            uint64_t quiero = (paso <= 0 && g_huecos_guardados)
+                                  ? g_huecos[i].antes : (uint64_t)objetivo;
+            if (!re4_qword(g_huecos[i].base + g_huecos[i].off, &v2)) {
+                continue;
             }
+            LOGF("   %s+0x%llx vale 0x%llx%s\n", g_huecos[i].es_gestor ? "gestor" : "leon",
+                 (unsigned long long)g_huecos[i].off, (unsigned long long)v2,
+                 (v2 == quiero) ? "  (lo nuestro)" : "  (EL JUEGO LA CAMBIA)");
+            if (v2 == quiero) {
+                nuestras++;
+            } else {
+                otras++;
+            }
+        }
+        LOGF("   VEREDICTO: %d de %d casillas se quedaron con lo nuestro", nuestras, g_nhuecos);
+        if (otras == 0) {
+            LOGF(".\n");
+            LOGF("   Si Leon no cambia de aspecto, la ficha no esta en Leon: hay que buscarla en\n");
+            LOGF("   el objeto que de verdad lo dibuja (la lista de entidades).\n");
+        } else {
+            LOGF("; el juego reescribio %d.\n", otras);
         }
     }
     log_flush();
