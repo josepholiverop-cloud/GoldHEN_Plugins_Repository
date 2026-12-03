@@ -3,9 +3,9 @@
 #include "plugin_common.h"
 
 attr_public const char *g_pluginName = "re4coop";
-attr_public const char *g_pluginDesc = "RE4 coop - peticiones del gestor en historia";
+attr_public const char *g_pluginDesc = "RE4 coop - eleccion de plaza en historia";
 attr_public const char *g_pluginAuth = "re4coop";
-attr_public uint32_t g_pluginVersion = 0x00000029;
+attr_public uint32_t g_pluginVersion = 0x00000030;
 
 extern int list_modules(int *, size_t, size_t *) __asm__("sceKernelGetModuleList");
 extern int get_symbol(int, const char *, void **) __asm__("sceKernelDlsym");
@@ -101,10 +101,10 @@ static int open_guest(int *owned)
 }
 
 /* Informes de Ashley para CUSA04885 01.01. */
-#define REPORT "/data/GoldHEN/re4coop_v029.txt"
-#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v029_parcial.txt"
-#define TURN_REPORT "/data/GoldHEN/re4coop_v029_giro.txt"
-#define SCRATCH "/data/GoldHEN/re4coop_v029.tmp"
+#define REPORT "/data/GoldHEN/re4coop_v030.txt"
+#define PARTIAL_REPORT "/data/GoldHEN/re4coop_v030_parcial.txt"
+#define TURN_REPORT "/data/GoldHEN/re4coop_v030_giro.txt"
+#define SCRATCH "/data/GoldHEN/re4coop_v030.tmp"
 #define KRAUSER_CLASS 0xd28410u
 #define ACTOR_SLOT_A 0xea5b10u
 #define ACTOR_SLOT_B 0xd58ee0u
@@ -112,17 +112,17 @@ static int open_guest(int *owned)
 #define ASH_CLASS   0xd27ef0u
 #define ASH_SLOT 0xea5b18u
 #define ASH_YAW 0xb4u
-#define REQUEST_REPORT "/data/GoldHEN/re4coop_v029_peticion.txt"
-#define MANAGER_REPORT "/data/GoldHEN/re4coop_v029_ruta_leon.txt"
-#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v029_detalle_jugador.txt"
-#define ROSTER_REPORT "/data/GoldHEN/re4coop_v029_actividad.txt"
-#define TABLE_REPORT "/data/GoldHEN/re4coop_v029_dos_cuerpos.txt"
-#define LOAD_REPORT "/data/GoldHEN/re4coop_v029_carga_leon.txt"
-#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v029_campana.txt"
-#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v029_krauser.txt"
-#define LEON_REPORT "/data/GoldHEN/re4coop_v029_leon.txt"
-#define STEP_REPORT "/data/GoldHEN/re4coop_v029_paso.txt"
-#define SLIDE_REPORT "/data/GoldHEN/re4coop_v029_deslizamiento.txt"
+#define REQUEST_REPORT "/data/GoldHEN/re4coop_v030_plaza.txt"
+#define MANAGER_REPORT "/data/GoldHEN/re4coop_v030_ruta_leon.txt"
+#define PRIMARY_REPORT "/data/GoldHEN/re4coop_v030_detalle_jugador.txt"
+#define ROSTER_REPORT "/data/GoldHEN/re4coop_v030_actividad.txt"
+#define TABLE_REPORT "/data/GoldHEN/re4coop_v030_dos_cuerpos.txt"
+#define LOAD_REPORT "/data/GoldHEN/re4coop_v030_carga_leon.txt"
+#define CAMPAIGN_REPORT "/data/GoldHEN/re4coop_v030_campana.txt"
+#define KRAUSER_REPORT "/data/GoldHEN/re4coop_v030_krauser.txt"
+#define LEON_REPORT "/data/GoldHEN/re4coop_v030_leon.txt"
+#define STEP_REPORT "/data/GoldHEN/re4coop_v030_paso.txt"
+#define SLIDE_REPORT "/data/GoldHEN/re4coop_v030_deslizamiento.txt"
 #define CANDIDATE_A_X 164u
 #define CANDIDATE_A_Z 172u
 #define ASH_X 0x24u
@@ -327,7 +327,7 @@ static void start_report(const char *title)
 {
     report_len = 0;
     overflow = 0;
-    report_text("RE4COOP v0.29 | ");
+    report_text("RE4COOP v0.30 | ");
     report_text(title); report_text("\n");
 }
 
@@ -2308,30 +2308,72 @@ static const char *inspect_actor_manager(void)
     return "Lista la lectura de la ruta de Leon";
 }
 
-/* Una sola pasada por el texto de esta edicion. Los resultados son candidatos
-   para leer en el PC. El gesto nunca transfiere el control a esos destinos. */
-enum { REQ_BLOCK = 32768, REQ_LOOK = 48, REQ_LIMIT = 16 * 1024 * 1024, REQ_KEEP = 4 };
-enum RequestKind { TO_METHOD, MANAGER_ZERO, MANAGER_CALL, MANAGER_RDI, MANAGER_OTHER, REQ_KINDS };
-typedef struct { uintptr_t site, target; } RequestHit;
+/* Rastreo acotado de la entrada 7. Todo el texto se copia como datos. */
+enum { REQ_BLOCK = 32768, REQ_LOOK = 192, REQ_LIMIT = 16 * 1024 * 1024 };
+enum { MAX_REFS = 1024, MAX_TARGETS = 192, MAX_EXAMPLES = 5, LOOK_NEAR = 448 };
+enum SlotOrigin { PAIR_IN_TEXT, BY_MANAGER, IN_TARGET, ORIGINS };
+typedef struct { uintptr_t site, source; } SlotAnchor;
+typedef struct {
+    uintptr_t site, start, source;
+    unsigned score, distance, paired;
+} SlotExample;
 static uint8_t request_bytes[REQ_BLOCK + REQ_LOOK];
-static RequestHit request_hits[REQ_KINDS][REQ_KEEP];
-static unsigned request_counts[REQ_KINDS], request_used[REQ_KINDS];
+static uintptr_t manager_refs[MAX_REFS];
+static SlotAnchor manager_targets[MAX_TARGETS];
+static SlotExample examples[ORIGINS][MAX_EXAMPLES];
+static unsigned refs, targets, used[ORIGINS], seen[ORIGINS], lost_refs, lost_targets, gaps;
 
-static void note_request(enum RequestKind k, uintptr_t site, uintptr_t target)
+static int has_room_mask(const uint8_t *p, size_t n)
 {
-    ++request_counts[k];
-    unsigned used = request_used[k];
-    for (unsigned i = 0; i < used; ++i)
-        if (k != TO_METHOD && target && request_hits[k][i].target == target) return;
-    unsigned keep = k == MANAGER_ZERO || k == MANAGER_CALL ? REQ_KEEP : 2;
-    if (used >= keep) return;
-    request_hits[k][used].site = site;
-    request_hits[k][used].target = target;
-    request_used[k] = used + 1;
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (p[i] == 0x01 && p[i+1] == 0x06) return 1;
+    return 0;
 }
 
-/* Tras un LEA en RDI, solo avanzar por instrucciones completas de registro.
-   Una asignacion a RDI termina el seguimiento. El cero es una pista local. */
+/* FF /2 con desplazamiento corto, o MOV de la entrada seguido del patron
+   CALL al mismo registro. Una coincidencia requiere revisar las instrucciones. */
+static int slot_form(const uint8_t *p, size_t n, uint8_t offset)
+{
+    if (n < 3) return 0;
+    if (p[0] == 0xff && (p[1] & 0xf8) == 0x50 && (p[1] & 7) != 4 && p[2] == offset) return 1;
+    if (n < 6 || (p[0] & 0xf8) != 0x48 || p[1] != 0x8b ||
+        (p[2] & 0xc0) != 0x40 || (p[2] & 7) == 4 || p[3] != offset) return 0;
+    unsigned reg = ((p[2] >> 3) & 7u) + ((p[0] & 4u) ? 8u : 0u);
+    size_t end = n < 24 ? n : 24;
+    for (size_t j = 4; j + 1 < end; ++j) {
+        if (p[j] == 0xff && p[j+1] == (0xd0u | (reg & 7u))) {
+            int extended = (p[j-1] & 0xf0) == 0x40 && (p[j-1] & 1);
+            if ((reg >= 8) == extended) return 1;
+        }
+    }
+    return 0;
+}
+
+static void keep_example(enum SlotOrigin kind, SlotExample example)
+{
+    ++seen[kind];
+    SlotExample *list = examples[kind];
+    unsigned n = used[kind], at = 0;
+    while (at < n && list[at].site != example.site) ++at;
+    if (at < n && list[at].score >= example.score) return;
+    if (at == n) {
+        if (n == MAX_EXAMPLES) {
+            if (list[n-1].score >= example.score) return;
+            at = n-1;
+        } else ++used[kind];
+    }
+    while (at && list[at-1].score < example.score) { list[at] = list[at-1]; --at; }
+    list[at] = example;
+}
+
+static void record_target(uintptr_t pc, uintptr_t target)
+{
+    for (unsigned j = 0; j < targets; ++j)
+        if (manager_targets[j].site == target) return;
+    if (targets == MAX_TARGETS) { ++lost_targets; return; }
+    manager_targets[targets++] = (SlotAnchor){target, pc};
+}
+
 static uintptr_t request_target(uintptr_t pc, const uint8_t *p, size_t n, int *zero)
 {
     for (size_t i = 7; i < n;) {
@@ -2362,74 +2404,94 @@ static uintptr_t request_target(uintptr_t pc, const uint8_t *p, size_t n, int *z
     return 0;
 }
 
-static void find_requests(uintptr_t pc, size_t step, size_t n)
+static int manager_ref_at(uintptr_t pc, const uint8_t *p)
+{
+    return (p[0] == 0x48 || p[0] == 0x4c) && p[1] == 0x8d && (p[2] & 0xc7) == 5 &&
+           (int64_t)(pc+7) + relative_word(p+3) == (int64_t)EM_HEADER;
+}
+
+static void collect_slot_sites(uintptr_t start, size_t step, size_t n)
 {
     for (size_t i = 0; i < step; ++i) {
         const uint8_t *p = request_bytes + i;
-        uintptr_t site = pc + i;
-        if (p[0] == 0xe8 && n - i >= 5 &&
-            (int64_t)(site + 5) + relative_word(p + 1) == ROOM_METHOD) {
-            note_request(TO_METHOD, site, ROOM_METHOD);
-        } else if (n - i >= 7 && (p[0] == 0x48 || p[0] == 0x4c) &&
-                   p[1] == 0x8d && (p[2] & 0xc7) == 5 &&
-                   (int64_t)(site + 7) + relative_word(p + 3) == (int64_t)EM_HEADER) {
-            if (p[0] != 0x48 || p[2] != 0x3d) {
-                note_request(MANAGER_OTHER, site, 0);
-                continue;
+        size_t left = n-i;
+        uintptr_t pc = start+i;
+        if (left >= 7 && manager_ref_at(pc, p)) {
+            if (refs < MAX_REFS) manager_refs[refs++] = pc; else ++lost_refs;
+            if (p[0] == 0x48 && p[2] == 0x3d) {
+                int zero = 0;
+                uintptr_t t = request_target(pc, p, left < 48 ? left : 48, &zero);
+                if (t) record_target(pc, t);
             }
-            int zero = 0;
-            size_t look = n - i < REQ_LOOK ? n - i : REQ_LOOK;
-            uintptr_t target = request_target(site, p, look, &zero);
-            enum RequestKind k = !target ? MANAGER_RDI : zero ? MANAGER_ZERO : MANAGER_CALL;
-            note_request(k, site, target);
+        }
+        if (!slot_form(p, left, 0x20)) continue;
+        size_t end = left < REQ_LOOK ? left : REQ_LOOK;
+        for (size_t j = 3; j + 3 <= end; ++j) {
+            if (!slot_form(p+j, end-j, 0x38)) continue;
+            size_t back = i < 128 ? i : 128;
+            unsigned score = (unsigned)(REQ_LOOK-j);
+            if (has_room_mask(p-back, back+j)) score += 500;
+            SlotExample e = {pc+j, pc, 0, score, (unsigned)j, 1};
+            keep_example(PAIR_IN_TEXT, e);
+            break;
         }
     }
 }
 
-static int report_requests(void)
+static void inspect_slot_window(enum SlotOrigin kind, uintptr_t start, uintptr_t source)
 {
-    static const char *const labels[] = {
-        "E8 hacia entrada 7", "Gestor en RDI, se vio un cero en ESI/EDX y E8",
-        "Gestor en RDI seguido de E8", "Gestor en RDI, secuencia sin resolver",
-        "Gestor en otro registro"
+    if (kind == IN_TARGET) {
+        int zero = 0;
+        if (!same_text_copy(source,48) || !manager_ref_at(source,primary_bytes) ||
+            primary_bytes[0] != 0x48 || primary_bytes[2] != 0x3d ||
+            request_target(source,primary_bytes,48,&zero) != start) { ++gaps; return; }
+    }
+    if (!same_text_copy(start, LOOK_NEAR) ||
+        (kind == BY_MANAGER && !manager_ref_at(start,primary_bytes))) { ++gaps; return; }
+    size_t last_clear = LOOK_NEAR;
+    for (size_t i = 0; i + 3 <= LOOK_NEAR; ++i) {
+        const uint8_t *p = primary_bytes+i;
+        if (slot_form(p, LOOK_NEAR-i, 0x20)) last_clear = i;
+        if (!slot_form(p, LOOK_NEAR-i, 0x38)) continue;
+        unsigned paired = last_clear < i && i-last_clear < REQ_LOOK;
+        unsigned mask = (unsigned)has_room_mask(primary_bytes, i);
+        unsigned score = 1000u * paired + 500u * mask + (unsigned)(LOOK_NEAR-i);
+        keep_example(kind, (SlotExample){start+i,start,source,score,(unsigned)i,paired});
+    }
+}
+
+/* Los comienzos y el sitio de la coincidencia quedan identificados en el TXT.
+   Las ventanas largas dan contexto para distinguir una reserva de una baja. */
+static int report_slot_examples(void)
+{
+    static const char *const label[] = {
+        "Dos entradas cercanas en el texto (gestor por verificar)",
+        "Ventana desde una referencia al gestor", "Ventana desde un destino que recibe el gestor"
     };
-    unsigned missing = 0, examples = 0;
-    for (unsigned k = 0; k < REQ_KINDS; ++k) {
-        report_text(labels[k]); report_count(" | total = ", request_counts[k]);
-        for (unsigned j = 0; j < request_used[k]; ++j) {
-            const RequestHit *h = &request_hits[k][j];
-            uintptr_t start = h->site - 24;
-            report_count(" Sitio relativo al ejecutable = ", (unsigned)(h->site - 0x400000u));
-            if (!same_text_copy(start, 88)) { ++missing; report_text(" Contexto ilegible.\n"); continue; }
-            const uint8_t *p = primary_bytes + 24;
-            if (k == TO_METHOD) {
-                if (p[0] != 0xe8 || (int64_t)(h->site + 5) + relative_word(p + 1) != ROOM_METHOD) {
-                    ++missing; report_text(" El patron E8 cambio.\n"); continue;
-                }
-            } else {
-                if ((p[0] != 0x48 && p[0] != 0x4c) || p[1] != 0x8d || (p[2] & 0xc7) != 5 ||
-                    (int64_t)(h->site + 7) + relative_word(p + 3) != (int64_t)EM_HEADER) {
-                    ++missing; report_text(" La referencia al gestor cambio.\n"); continue;
-                }
-                int zero = 0;
-                int rdi = p[0] == 0x48 && p[2] == 0x3d;
-                uintptr_t target = rdi ? request_target(h->site, p, REQ_LOOK, &zero) : 0;
-                enum RequestKind kind = !rdi ? MANAGER_OTHER : !target ? MANAGER_RDI :
-                                        zero ? MANAGER_ZERO : MANAGER_CALL;
-                if ((unsigned)kind != k || target != h->target) {
-                    ++missing; report_text(" La secuencia posterior cambio.\n"); continue;
-                }
+    unsigned printed = 0;
+    for (unsigned k = 0; k < ORIGINS; ++k) {
+        report_text(label[k]); report_count(" | coincidencias antes de agrupar = ", seen[k]);
+        for (unsigned i = 0; i < used[k]; ++i) {
+            const SlotExample *e = &examples[k][i];
+            size_t before = k == PAIR_IN_TEXT && game_text(e->start-128, 128) ? 128 : 0;
+            uintptr_t first = e->start-before;
+            size_t n = k == PAIR_IN_TEXT ? before+e->distance+64 : LOOK_NEAR;
+            if (!same_text_copy(first,n) || !slot_form(primary_bytes+(e->site-first),
+                    n-(size_t)(e->site-first),0x38) ||
+                (k == PAIR_IN_TEXT && !slot_form(primary_bytes+before,n-before,0x20))) {
+                ++gaps; report_text(" Ejemplo sin reconfirmar.\n"); continue;
             }
-            ++examples;
-            report_text(" Contexto (el sitio empieza en 24)\n");
-            report_code_rows(primary_bytes, 88, 0);
-            if (!h->target || h->target == ROOM_METHOD) continue;
-            report_count(" Destino relativo al ejecutable = ", (unsigned)(h->target - 0x400000u));
-            if (!same_text_copy(h->target, 320)) { ++missing; report_text(" Destino ilegible.\n"); continue; }
-            report_code_rows(primary_bytes, 320, 0);
+            report_count(" Inicio relativo = ", (unsigned)(first-0x400000u));
+            report_count(" Coincidencia dentro de la ventana = ", (unsigned)(e->site-first));
+            if (e->source) report_count(" Referencia al gestor relativa = ", (unsigned)(e->source-0x400000u));
+            report_count(" Con indicio de entrada +32 anterior = ", e->paired);
+            report_count(" Bytes 01 06 antes de la coincidencia = ",
+                        (unsigned)has_room_mask(primary_bytes,(size_t)(e->site-first)));
+            report_code_rows(primary_bytes,n,0);
+            ++printed;
         }
     }
-    return missing ? -1 : (int)examples;
+    return (int)printed;
 }
 
 static const char *inspect_manager_requests(void)
@@ -2439,41 +2501,76 @@ static const char *inspect_manager_requests(void)
     ModelCatalog h, end;
     uintptr_t method, check;
     if (leon_slot != ACTOR_SLOT_A || read_roster_header(&h) || actor_table_index(&h, leon) != 0 ||
-        !actor_manager_name(h.type) || !table_bytes_in_game(h.type, 8 * sizeof(method)) ||
-        !snapshot(h.type + 7 * sizeof(method), &method, sizeof(method)) || method != ROOM_METHOD)
+        !actor_manager_name(h.type) || !table_bytes_in_game(h.type, 8*sizeof(method)) ||
+        !snapshot(h.type+7*sizeof(method), &method,sizeof(method)) || method != ROOM_METHOD)
         return "Gestor o Leon de la plaza cero sin confirmar";
-    for (unsigned k = 0; k < REQ_KINDS; ++k) { request_counts[k] = 0; request_used[k] = 0; }
+    refs = targets = lost_refs = lost_targets = gaps = 0;
+    for (unsigned k = 0; k < ORIGINS; ++k) used[k] = seen[k] = 0;
     size_t attempted = 0, read = 0;
     int capped = 0;
     for (unsigned s = 0; s < game.count; ++s) {
         const Segment *seg = &game.seg[s];
         if ((seg->prot & 5) != 5) continue;
         size_t limit = seg->size;
-        if (limit > REQ_LIMIT - attempted) { limit = REQ_LIMIT - attempted; capped = 1; }
+        if (limit > REQ_LIMIT-attempted) { limit = REQ_LIMIT-attempted; capped = 1; }
         for (size_t off = 0; off < limit;) {
             if (should_stop()) return "Lectura interrumpida";
-            size_t remaining = limit - off;
+            size_t remaining = limit-off;
             size_t step = remaining < REQ_BLOCK ? remaining : REQ_BLOCK;
             size_t n = remaining < sizeof(request_bytes) ? remaining : sizeof(request_bytes);
-            if (snapshot(seg->address + off, request_bytes, n)) {
-                find_requests(seg->address + off, step, n);
+            if (snapshot(seg->address+off,request_bytes,n)) {
+                collect_slot_sites(seg->address+off,step,n);
                 read += step;
             }
             off += step;
-            if ((off % (8 * REQ_BLOCK)) == 0 && wait_us(1000) != 0) return "Lectura interrumpida";
+            if (off % (8*REQ_BLOCK) == 0 && wait_us(1000) != 0) return "Lectura interrumpida";
         }
         attempted += limit;
     }
     report_count("Bytes previstos = ", (unsigned)attempted);
     report_count("Bytes leidos = ", (unsigned)read);
-    if (capped) report_text("Se alcanzo el limite de texto.\n");
-    int examples = report_requests();
-    if (read_roster_header(&end) || !same_catalog(&h, &end) ||
-        actor_in_slot(ACTOR_SLOT_A, LEON_CLASS) != leon ||
-        !snapshot(h.type + 7 * sizeof(method), &check, sizeof(check)) || check != method)
+    if (capped) report_text("Limite de texto alcanzado.\n");
+    report_count("Referencias conservadas = ",refs);
+    report_count("Destinos directos distintos conservados = ",targets);
+    for (unsigned i = 0; i < targets; ++i) {
+        if (should_stop()) return "Lectura interrumpida";
+        report_count(" Destino relativo = ", (unsigned)(manager_targets[i].site-0x400000u));
+        inspect_slot_window(IN_TARGET,manager_targets[i].site,manager_targets[i].source);
+    }
+    for (unsigned i = 0; i < refs; ++i) {
+        if (should_stop()) return "Lectura interrumpida";
+        inspect_slot_window(BY_MANAGER,manager_refs[i],manager_refs[i]);
+        if (i % 64 == 63 && wait_us(1000) != 0) return "Lectura interrumpida";
+    }
+    int details = report_slot_examples();
+    if (!used[BY_MANAGER] && !used[IN_TARGET]) {
+        unsigned extra = 0;
+        for (unsigned i = 0; i < targets && extra < 3; ++i) {
+            uintptr_t t = manager_targets[i].site;
+            /* Los cuatro destinos ya leidos y explicados en la v0.29. */
+            if (t == 0x4945a0 || t == 0x4944e0 || t == 0x494620 || t == 0x494260) continue;
+            int ignored = 0;
+            uintptr_t source = manager_targets[i].source;
+            if (!same_text_copy(source,48) || !manager_ref_at(source,primary_bytes) ||
+                primary_bytes[0] != 0x48 || primary_bytes[2] != 0x3d ||
+                request_target(source,primary_bytes,48,&ignored) != t || !same_text_copy(t,320)) {
+                ++gaps; continue;
+            }
+            report_count(" Otro destino directo para revisar, relativo = ", (unsigned)(t-0x400000u));
+            report_code_rows(primary_bytes,320,0);
+            ++extra;
+        }
+    }
+    report_count("Referencias omitidas por limite = ",lost_refs);
+    report_count("Destinos omitidos por limite (ocurrencias) = ",lost_targets);
+    report_count("Ventanas ilegibles o distintas = ",gaps);
+    if (read_roster_header(&end) || !same_catalog(&h,&end) ||
+        actor_in_slot(ACTOR_SLOT_A,LEON_CLASS) != leon ||
+        !snapshot(h.type+7*sizeof(method),&check,sizeof(check)) || check != method)
         return "Lectura parcial por cambio de sala o protagonista";
-    if (!attempted || read != attempted || capped || examples < 0) return "Lectura parcial de las peticiones";
-    return examples ? "Lista la lectura de peticiones de la sala" : "Sin coincidencias en las formas buscadas";
+    if (gaps || lost_refs || lost_targets || !attempted || read != attempted || capped)
+        return "Lectura parcial de los usos de la tabla";
+    return details ? "Lista la lectura de los usos de la tabla" : "Sin coincidencias en las formas buscadas";
 }
 
 /* Con el stick a tope, pedir tres grados por lectura. Cerca del centro, cero. */
@@ -2506,7 +2603,7 @@ static void *check_guest(void *arg)
                 wait_us(250000);
                 continue;
             }
-            NotifyStatic(TEX_ICON_SYSTEM, "v0.29 - Con Leon en pantalla: pulsa izquierda en la cruceta del mando 2");
+            NotifyStatic(TEX_ICON_SYSTEM, "v0.30 - Con Leon en pantalla: pulsa izquierda en la cruceta del mando 2");
         }
         if (pad_read(handle, pad_state) != 0) {
             if (temp_fd >= 0) finish_turn("Giro detenido: mando 2 desconectado");
@@ -2562,7 +2659,7 @@ static void *check_guest(void *arg)
                    lx >= 96 && lx <= 160 && ly >= 96 && ly <= 160 && ry >= 96 && ry <= 160) {
             if (temp_fd >= 0) finish_turn("Giro terminado");
             if (left_tap) {
-                start_report("Peticiones al gestor de la sala");
+                start_report("Uso de la tabla para elegir una plaza");
                 const char *result = inspect_manager_requests();
                 finish_report(result, REQUEST_REPORT, REQUEST_REPORT ".part");
             } else if (right_tap) {
@@ -2627,7 +2724,7 @@ static void *check_guest(void *arg)
             if (captured == TRACE_SAMPLES) {
                 finish_report(outcome, REPORT, REPORT ".part");
             } else {
-                report_text("Destino: re4coop_v029_parcial.txt\n");
+                report_text("Destino: re4coop_v030_parcial.txt\n");
                 finish_report(outcome, PARTIAL_REPORT, PARTIAL_REPORT ".part");
             }
             armed = 0;
@@ -2660,10 +2757,10 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[])
     if (worker != NULL)
         return 0;
     __atomic_store_n(&stopping, 0, __ATOMIC_RELEASE);
-    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.29 - cargado");
+    NotifyStatic(TEX_ICON_SYSTEM, "RE4COOP v0.30 - cargado");
     void *thread = NULL;
     if (start_thread(&thread, NULL, check_guest, NULL, "re4coop_pad") != 0)
-        NotifyStatic(TEX_ICON_SYSTEM, "v0.29 - No se pudo iniciar la lectura");
+        NotifyStatic(TEX_ICON_SYSTEM, "v0.30 - No se pudo iniciar la lectura");
     else
         worker = thread;
     return 0;
